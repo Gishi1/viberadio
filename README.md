@@ -116,8 +116,8 @@ Download `viberadio-<version>-linux-x86_64.tar.gz` from the releases page,
 extract it and run the binary:
 
 ```bash
-tar xzf viberadio-0.1.0-linux-x86_64.tar.gz
-./viberadio-0.1.0-linux-x86_64/viberadio
+tar xzf viberadio-0.1.2-linux-x86_64.tar.gz
+./viberadio-0.1.2-linux-x86_64/viberadio
 ```
 
 The tarball contains the binary, desktop file, icon, AppStream metadata and
@@ -129,8 +129,8 @@ Download `viberadio-<version>-linux-x86_64.AppImage`, make it executable and
 run it:
 
 ```bash
-chmod +x viberadio-0.1.0-linux-x86_64.AppImage
-./viberadio-0.1.0-linux-x86_64.AppImage
+chmod +x viberadio-0.1.2-linux-x86_64.AppImage
+./viberadio-0.1.2-linux-x86_64.AppImage
 ```
 
 The AppImage bundles the shared libraries it needs. It still requires FUSE; on
@@ -144,8 +144,8 @@ Download `viberadio-<version>-macos-aarch64.tar.gz` for Apple Silicon or
 binary:
 
 ```bash
-tar xzf viberadio-0.1.0-macos-aarch64.tar.gz
-./viberadio-0.1.0-macos-aarch64/viberadio
+tar xzf viberadio-0.1.2-macos-aarch64.tar.gz
+./viberadio-0.1.2-macos-aarch64/viberadio
 ```
 
 The build is unsigned, so macOS may refuse to open it. Allow it once under
@@ -153,7 +153,7 @@ The build is unsigned, so macOS may refuse to open it. Allow it once under
 flag:
 
 ```bash
-xattr -d com.apple.quarantine viberadio-0.1.0-macos-aarch64/viberadio
+xattr -d com.apple.quarantine viberadio-0.1.2-macos-aarch64/viberadio
 ```
 
 ### Windows
@@ -174,14 +174,15 @@ cargo build --release
 ./target/release/viberadio
 ```
 
-With Nix, the included flake provides the same toolchain:
+With Nix, the included flake provides the pinned toolchain from
+`rust-toolchain.toml` and the libraries the window needs at runtime:
 
 ```bash
 nix develop
 cargo build --release
 ```
 
-Or with the classic shell:
+Or with the classic shell, which uses your channel's Rust:
 
 ```bash
 nix-shell --run "cargo build --release"
@@ -216,7 +217,11 @@ still stored and can be identified later.
 cargo test          # offline suite; live-network tests are ignored
 cargo build         # debug binary
 cargo build --release
+cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings
 ```
+
+See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the repository layout and the
+pinned toolchain.
 
 The test suite covers the ICY demuxer, stream boundaries, recording splits,
 fingerprinting, database migrations, imports, scheduling, the wishlist matcher,

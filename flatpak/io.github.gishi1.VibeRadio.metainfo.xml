@@ -20,12 +20,16 @@
   <url type="bugtracker">https://github.com/Gishi1/viberadio/issues</url>
   <screenshots>
     <screenshot type="default">
-      <image>https://raw.githubusercontent.com/Gishi1/viberadio/main/docs/screenshots/main.png</image>
+      <image>https://raw.githubusercontent.com/Gishi1/viberadio/master/docs/screenshots/main.png</image>
       <caption>Dark theme</caption>
     </screenshot>
     <screenshot>
-      <image>https://raw.githubusercontent.com/Gishi1/viberadio/main/docs/screenshots/light.png</image>
+      <image>https://raw.githubusercontent.com/Gishi1/viberadio/master/docs/screenshots/light.png</image>
       <caption>Light theme</caption>
+    </screenshot>
+    <screenshot>
+      <image>https://raw.githubusercontent.com/Gishi1/viberadio/master/docs/screenshots/display.png</image>
+      <caption>Display mode</caption>
     </screenshot>
   </screenshots>
   <releases>
