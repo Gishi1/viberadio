@@ -45,6 +45,8 @@ packaging scripts:
 | --- | --- |
 | `scripts/release.sh` | Linux tarball with desktop integration files |
 | `scripts/package-appimage.sh` | `viberadio-<version>-linux-<arch>.AppImage` |
+| `scripts/package-deb.sh` | `viberadio_<version>_<arch>.deb` (build on Debian/Ubuntu) |
+| `scripts/package-deb-docker.sh` | The same `.deb`, built in a clean Debian container |
 | `scripts/package-macos.sh` | `viberadio-<version>-macos-<arch>.tar.gz` |
 | `scripts/package-windows.ps1` | `viberadio-<version>-windows-x86_64.zip` |
 

@@ -3928,6 +3928,19 @@
     {
         "type": "archive",
         "archive-type": "tar-gzip",
+        "url": "https://static.crates.io/crates/opus-decoder/opus-decoder-0.1.1.crate",
+        "sha256": "15ae32c275dabb0cd2c863460bf349e9abc3568ba2abf0f9eb7b7d2edeeed07e",
+        "dest": "cargo/vendor/opus-decoder-0.1.1"
+    },
+    {
+        "type": "inline",
+        "contents": "{\"package\": \"15ae32c275dabb0cd2c863460bf349e9abc3568ba2abf0f9eb7b7d2edeeed07e\", \"files\": {}}",
+        "dest": "cargo/vendor/opus-decoder-0.1.1",
+        "dest-filename": ".cargo-checksum.json"
+    },
+    {
+        "type": "archive",
+        "archive-type": "tar-gzip",
         "url": "https://static.crates.io/crates/orbclient/orbclient-0.3.55.crate",
         "sha256": "5df339f526ea9a60e371768d50efc2f2508c7203290731565d1f7a6f71d21747",
         "dest": "cargo/vendor/orbclient-0.3.55"

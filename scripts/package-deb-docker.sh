@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Build the Debian package in a clean Debian container and copy it to dist/.
+#
+#   scripts/package-deb-docker.sh
 # This avoids a NixOS-built binary that links to /nix/store.
 set -euo pipefail
 
@@ -12,8 +14,8 @@ if ! command -v docker >/dev/null 2>&1; then
 fi
 
 docker build -f packaging/Dockerfile.release -t viberadio-release .
-mkdir -p artifacts
+mkdir -p dist
 docker run --rm --user "$(id -u):$(id -g)" \
-    -v "$ROOT/artifacts:/out" viberadio-release \
-    cp -a /src/artifacts/. /out/
-echo "artifacts copied to artifacts/"
+    -v "$ROOT/dist:/out" viberadio-release \
+    sh -c 'cp -a /src/dist/*.deb /out/'
+echo "package copied to dist/"

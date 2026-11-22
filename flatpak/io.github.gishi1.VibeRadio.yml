@@ -33,9 +33,10 @@ modules:
         skip:
           - target
           - dist
-          - artifacts
           - .git
-          - docs/reviews
+          - reviews
+          - .dropstone
+          - .claude
           - flatpak/.flatpak-builder
           - flatpak/build-dir
       - cargo-sources.json

@@ -1,7 +1,5 @@
 /target
 /dist
-/artifacts
-/AppDir
 *.db
 *.db-journal
 *.sqlite
@@ -22,5 +20,9 @@ flatpak/repo/
 *.tar.gz
 *.zip
 
-# Local review notes
+# Local review notes and per-user AI-assistant settings
 /reviews
+/.dropstone/
+/.claude/*
+# Project skills are shared; per-user settings stay local.
+!/.claude/skills/

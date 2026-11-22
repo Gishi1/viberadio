@@ -1,13 +1,18 @@
 #!/usr/bin/env bash
 # Build a Debian package from the release binary.
 #
-# Build this on Debian/Ubuntu (or inside packaging/Dockerfile.release), not on
+#   scripts/package-deb.sh              # write to dist/
+#   scripts/package-deb.sh /tmp/rel     # write somewhere else
+#
+# Build this on Debian/Ubuntu (or with scripts/package-deb-docker.sh), not on
 # NixOS: a NixOS build links to /nix/store and the package will not run on a
 # normal distribution. The script warns if it detects that.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
+
+DIST="${1:-$ROOT/dist}"
 
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
 if [[ -z "$VERSION" ]]; then
@@ -16,11 +21,11 @@ if [[ -z "$VERSION" ]]; then
 fi
 ARCH="$(dpkg --print-architecture)"
 
-cargo build --release
+cargo build --release --locked
 
 if ldd target/release/viberadio | grep -q /nix/store; then
     echo "warning: the binary links to /nix/store; build the release in" >&2
-    echo "packaging/Dockerfile.release for a portable package" >&2
+    echo "Docker (scripts/package-deb-docker.sh) for a portable package" >&2
 fi
 
 STAGE="$(mktemp -d)"
@@ -51,7 +56,7 @@ Description: Native internet-radio client
  schedules, metadata history and Dynamic Boost.
 EOF
 
-mkdir -p artifacts
-OUT="artifacts/viberadio_${VERSION}_${ARCH}.deb"
+mkdir -p "$DIST"
+OUT="$DIST/viberadio_${VERSION}_${ARCH}.deb"
 dpkg-deb --build --root-owner-group "$STAGE" "$OUT"
 echo "wrote $OUT"

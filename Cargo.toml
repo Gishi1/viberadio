@@ -99,6 +99,11 @@ version = "2.4.1"
 [dependencies.idna]
 version = "0.4.0"
 
+[lints.clippy]
+# egui render functions take the widgets' state as plain arguments; bundling
+# them into one-off structs would only move the list elsewhere.
+too_many_arguments = "allow"
+
 [profile.release]
 # Keep release builds within a normal desktop's memory budget. `lto` and
 # `codegen-units = 1` push the egui/wgpu stack over the OOM killer on 16 GB

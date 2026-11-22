@@ -1,0 +1,8 @@
+# The one toolchain for this project: it matches `rust-version` in Cargo.toml
+# and the CI workflows. rustup selects it automatically inside the checkout,
+# and flake.nix reads this file, so every environment builds with the same
+# compiler and lints with the same clippy.
+[toolchain]
+channel = "1.86.0"
+profile = "minimal"
+components = ["clippy", "rustfmt"]

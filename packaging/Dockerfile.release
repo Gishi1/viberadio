@@ -16,4 +16,4 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /src
 COPY . .
-RUN packaging/build-deb.sh
+RUN scripts/package-deb.sh
