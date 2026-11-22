@@ -99,8 +99,7 @@ pub fn render(
             .iter()
             .filter(|index| {
                 let station = &stations[**index];
-                state.selected_stations.contains(&station.id)
-                    && station.bitrate.unwrap_or(0) == 0
+                state.selected_stations.contains(&station.id) && station.bitrate.unwrap_or(0) == 0
             })
             .count()
     };
@@ -145,8 +144,7 @@ pub fn render(
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.checkbox(&mut state.show_broken, t("table.show_broken"));
                 if broken > 0 {
-                    let label =
-                        tf("table.remove_broken", &[&broken.to_string()]);
+                    let label = tf("table.remove_broken", &[&broken.to_string()]);
                     if ui.button(label).clicked() {
                         actions.push(Action::RemoveBroken);
                     }
@@ -171,28 +169,43 @@ pub fn render(
 
     let old_spacing = ui.spacing().item_spacing.y;
     ui.spacing_mut().item_spacing.y = 0.0;
-    egui::ScrollArea::vertical()
+    let mut scroll = egui::ScrollArea::vertical()
         .id_salt("station-rows")
-        .auto_shrink([false, false])
-        .show_rows(ui, ROW_HEIGHT, indices.len(), |ui, range| {
-            for position in range {
-                let station = &stations[indices[position]];
-                let playing = live_stations.contains(&station.id);
-                let focused = selected == Some(station.id);
-                let active = active_station == Some(station.id);
-                render_row(
-                    ui,
-                    theme,
-                    station,
-                    playing,
-                    focused,
-                    active,
-                    &view_ids,
-                    state,
-                    &mut actions,
-                );
-            }
-        });
+        .auto_shrink([false, false]);
+    // Keep a keyboard-selected row inside the viewport. The rows are
+    // virtualised, so the offset is computed rather than scrolled to.
+    if let Some(row) = state.scroll_to_row.take() {
+        let id = ui.make_persistent_id(egui::Id::new("station-rows"));
+        let (offset, viewport) = egui::scroll_area::State::load(ui.ctx(), id)
+            .map(|scroll| (scroll.offset.y, ui.available_height()))
+            .unwrap_or((0.0, ui.available_height()));
+        let top = row as f32 * ROW_HEIGHT;
+        let bottom = top + ROW_HEIGHT;
+        if top < offset {
+            scroll = scroll.vertical_scroll_offset(top);
+        } else if bottom > offset + viewport {
+            scroll = scroll.vertical_scroll_offset((bottom - viewport).max(0.0));
+        }
+    }
+    scroll.show_rows(ui, ROW_HEIGHT, indices.len(), |ui, range| {
+        for position in range {
+            let station = &stations[indices[position]];
+            let playing = live_stations.contains(&station.id);
+            let focused = selected == Some(station.id);
+            let active = active_station == Some(station.id);
+            render_row(
+                ui,
+                theme,
+                station,
+                playing,
+                focused,
+                active,
+                &view_ids,
+                state,
+                &mut actions,
+            );
+        }
+    });
     ui.spacing_mut().item_spacing.y = old_spacing;
 
     actions
@@ -336,8 +349,11 @@ fn render_row(
         egui::Stroke::new(1.0, theme.border.gamma_multiply(0.5)),
     );
     if playing {
-        ui.painter()
-            .circle_filled(egui::pos2(rect.left() + 4.0, rect.center().y), 2.5, theme.accent);
+        ui.painter().circle_filled(
+            egui::pos2(rect.left() + 4.0, rect.center().y),
+            2.5,
+            theme.accent,
+        );
     }
 
     let columns = columns(rect);
@@ -378,7 +394,7 @@ fn render_row(
         FontId::proportional(text::BODY),
         name_color,
     );
-    let genre = meaningful(station.genre.as_deref());
+    let genre = crate::models::clean_genre(station.genre.as_deref());
     let bitrate = station.bitrate.filter(|value| *value > 0);
     let country = meaningful(station.country.as_deref());
     paint_clipped_text(
@@ -401,9 +417,11 @@ fn render_row(
             FontId::proportional(text::SECTION),
             theme.text_disabled,
         );
-        let suffix_pos = egui::pos2(bitrate_right - suffix.size().x, columns.bitrate.center().y);
-        ui.painter()
-            .galley(suffix_pos, suffix, theme.text_disabled);
+        let suffix_pos = egui::pos2(
+            bitrate_right - suffix.size().x,
+            columns.bitrate.center().y - suffix.size().y / 2.0,
+        );
+        ui.painter().galley(suffix_pos, suffix, theme.text_disabled);
         let number_right = suffix_pos.x - 4.0;
         paint_clipped_text(
             ui.painter(),
@@ -569,7 +587,10 @@ fn empty_filter(
                 .color(theme.text_secondary),
         );
         ui.add_space(space::M);
-        if !state.search.is_empty() && ui.add(primary_button(t("empty.clear_search"), theme)).clicked()
+        if !state.search.is_empty()
+            && ui
+                .add(primary_button(t("empty.clear_search"), theme))
+                .clicked()
         {
             state.search.clear();
             actions.push(Action::ClearSearch);

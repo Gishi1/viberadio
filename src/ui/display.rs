@@ -8,7 +8,9 @@ use crate::player::{EngineSnapshot, PlaybackStatus};
 use crate::station_playlist::StationPlaylist;
 
 use super::theme::Theme;
-use super::{ghost_button, primary_button, space, status_color, status_label, text, Action, TrackDisplay};
+use super::{
+    ghost_button, primary_button, space, status_color, status_label, text, Action, TrackDisplay,
+};
 
 pub fn render(
     ctx: &egui::Context,
@@ -29,7 +31,9 @@ pub fn render(
         )
         .show(ctx, |ui| {
             let active = engine.active.as_ref();
-            let status = active.map(|stream| stream.status).unwrap_or(PlaybackStatus::Stopped);
+            let status = active
+                .map(|stream| stream.status)
+                .unwrap_or(PlaybackStatus::Stopped);
             let now_playing = active
                 .and_then(|stream| {
                     stream
@@ -60,18 +64,12 @@ pub fn render(
                         .color(theme.text_secondary),
                 );
                 if let Some(station) = active_station {
-                    if ui
-                        .add(ghost_button(t("panel.info"), theme))
-                        .clicked()
-                    {
+                    if ui.add(ghost_button(t("panel.info"), theme)).clicked() {
                         actions.push(Action::OpenStationInfo(station.id));
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add(ghost_button(t("display.exit"), theme))
-                        .clicked()
-                    {
+                    if ui.add(ghost_button(t("display.exit"), theme)).clicked() {
                         actions.push(Action::ToggleDisplayMode);
                     }
                 });
@@ -135,7 +133,8 @@ pub fn render(
                                 .color(theme.text_secondary),
                         );
                     }
-                    if let Some(codec) = active_station.and_then(|station| station.codec.as_deref()) {
+                    if let Some(codec) = active_station.and_then(|station| station.codec.as_deref())
+                    {
                         ui.label(
                             egui::RichText::new(codec)
                                 .size(text::CAPTION)
@@ -149,9 +148,10 @@ pub fn render(
                 let recording = active_station
                     .map(|station| station.id)
                     .map(|station_id| {
-                        engine.streams.iter().any(|stream| {
-                            stream.station_id == Some(station_id) && stream.recording
-                        })
+                        engine
+                            .streams
+                            .iter()
+                            .any(|stream| stream.station_id == Some(station_id) && stream.recording)
                     })
                     .unwrap_or(false);
                 ui.horizontal(|ui| {
@@ -159,7 +159,8 @@ pub fn render(
                     if ui
                         .add_enabled(
                             selected.is_some(),
-                            ghost_button("↻", theme).min_size(egui::vec2(44.0 * scale, 44.0 * scale)),
+                            ghost_button("↻", theme)
+                                .min_size(egui::vec2(44.0 * scale, 44.0 * scale)),
                         )
                         .on_hover_text(t("player.restart_selected"))
                         .clicked()
@@ -212,7 +213,11 @@ pub fn render(
                     })
                     .stroke(egui::Stroke::new(
                         1.0,
-                        if recording { theme.danger } else { theme.border },
+                        if recording {
+                            theme.danger
+                        } else {
+                            theme.border
+                        },
                     ))
                     .rounding(12.0 * scale)
                     .min_size(egui::vec2(68.0 * scale, 32.0 * scale));
@@ -228,14 +233,7 @@ pub fn render(
                         actions.push(Action::ToggleRecord);
                     }
 
-                    let mut volume = volume;
-                    if ui
-                        .add_sized(
-                            [120.0 * scale, 24.0 * scale],
-                            egui::Slider::new(&mut volume, 0.0..=1.0).show_value(false),
-                        )
-                        .changed()
-                    {
+                    if let Some(volume) = super::player::volume_slider(ui, volume, 120.0 * scale) {
                         actions.push(Action::SetVolume(volume));
                     }
                 });

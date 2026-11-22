@@ -135,7 +135,11 @@ pub fn fallbacks(mask: u32) -> Vec<FallbackFont> {
 fn find_cjk() -> Option<FallbackFont> {
     let mut best: Option<(u8, PathBuf, u32)> = None;
     for (path, indices) in candidate_faces() {
-        if best.as_ref().map(|(score, _, _)| *score >= 9).unwrap_or(false) {
+        if best
+            .as_ref()
+            .map(|(score, _, _)| *score >= 9)
+            .unwrap_or(false)
+        {
             break;
         }
         let Ok(data) = std::fs::read(&path) else {
@@ -182,7 +186,10 @@ fn find_cjk() -> Option<FallbackFont> {
 fn find_script(script: &'static str, family: &str, sample: char) -> Option<FallbackFont> {
     #[cfg(target_os = "linux")]
     {
-        for pattern in [family.to_string(), format!(":charset={:04x}", sample as u32)] {
+        for pattern in [
+            family.to_string(),
+            format!(":charset={:04x}", sample as u32),
+        ] {
             if let Some((path, index)) = fontconfig_match(&pattern) {
                 if let Some(face) = load_face(script, &path, index, sample) {
                     return Some(face);
@@ -206,12 +213,7 @@ fn find_script(script: &'static str, family: &str, sample: char) -> Option<Fallb
     None
 }
 
-fn load_face(
-    script: &'static str,
-    path: &Path,
-    index: u32,
-    sample: char,
-) -> Option<FallbackFont> {
+fn load_face(script: &'static str, path: &Path, index: u32, sample: char) -> Option<FallbackFont> {
     let data = std::fs::read(path).ok()?;
     let face = ttf_parser::Face::parse(&data, index).ok()?;
     if !renders(&face, sample) {

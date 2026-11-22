@@ -35,9 +35,7 @@ pub fn song_end(samples: &[LevelSample], expected_seconds: Option<u32>) -> bool 
     }
     let start = samples.len().saturating_sub(MEDIAN_SAMPLES);
     let mut sorted: Vec<f32> = samples[start..].iter().map(|sample| sample.rms).collect();
-    sorted.sort_by(|left, right| {
-        left.partial_cmp(right).unwrap_or(std::cmp::Ordering::Equal)
-    });
+    sorted.sort_by(|left, right| left.partial_cmp(right).unwrap_or(std::cmp::Ordering::Equal));
     let median = sorted[sorted.len() / 2].max(0.005);
     let low = median * 0.2;
     if samples.len() >= SILENCE_SAMPLES {
@@ -66,10 +64,7 @@ pub fn song_end(samples: &[LevelSample], expected_seconds: Option<u32>) -> bool 
         let recent = &samples[samples.len() - 3..];
         let before = recent[0].rms.max(1e-6);
         let now = recent[2].rms.max(1e-6);
-        if 20.0 * (before / now).log10() >= 10.0
-            && recent[1].rms < low
-            && now < low
-        {
+        if 20.0 * (before / now).log10() >= 10.0 && recent[1].rms < low && now < low {
             return true;
         }
     }
@@ -137,9 +132,7 @@ mod tests {
 
     #[test]
     fn a_steady_song_is_not_the_end() {
-        let values: Vec<(f32, f32)> = (0..240)
-            .map(|index| (index as f32 * 0.5, 0.2))
-            .collect();
+        let values: Vec<(f32, f32)> = (0..240).map(|index| (index as f32 * 0.5, 0.2)).collect();
         assert!(!song_end(&samples(&values), Some(80)));
     }
 

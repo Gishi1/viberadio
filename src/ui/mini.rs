@@ -67,9 +67,7 @@ pub fn render(
                     if let Some(detail) = track.and_then(|track| track.detail.as_deref()) {
                         ui.add(
                             egui::Label::new(
-                                RichText::new(detail)
-                                    .size(11.0)
-                                    .color(theme.text_secondary),
+                                RichText::new(detail).size(11.0).color(theme.text_secondary),
                             )
                             .truncate(),
                         );
@@ -119,14 +117,7 @@ pub fn render(
                 {
                     actions.push(Action::StopAll);
                 }
-                let mut volume = volume;
-                if ui
-                    .add_sized(
-                        [96.0, 18.0],
-                        egui::Slider::new(&mut volume, 0.0..=1.0).show_value(false),
-                    )
-                    .changed()
-                {
+                if let Some(volume) = super::player::volume_slider(ui, volume, 96.0) {
                     actions.push(Action::SetVolume(volume));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

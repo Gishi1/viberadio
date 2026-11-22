@@ -152,7 +152,8 @@ pub fn fingerprint_file(path: &Path) -> Result<Fingerprint, String> {
         .map_err(|e| e.to_string())?;
 
     let tail_limit = ((sample_rate as usize * channels) / 2).max(1);
-    let mut tail: std::collections::VecDeque<f32> = std::collections::VecDeque::with_capacity(tail_limit);
+    let mut tail: std::collections::VecDeque<f32> =
+        std::collections::VecDeque::with_capacity(tail_limit);
     let mut total_sq = 0.0f64;
     let mut total_count = 0u64;
     let mut tail_sq = 0.0f64;
@@ -160,12 +161,11 @@ pub fn fingerprint_file(path: &Path) -> Result<Fingerprint, String> {
     let mut total_samples = 0u64;
     let mut first_loud: Option<u64> = None;
     let mut last_loud = 0u64;
-    let mut sample_index = 0u64;
     let hop_samples = ((sample_rate as u64 * channels as u64) / 2).max(1);
     let mut hop_sq = 0.0f64;
     let mut hop_count = 0u64;
     let mut envelope: Vec<f32> = Vec::new();
-    for sample in decoder {
+    for (sample_index, sample) in (0u64..).zip(decoder) {
         let sample = sample.clamp(-1.0, 1.0);
         if sample.abs() > 0.01 {
             if first_loud.is_none() {
@@ -173,7 +173,6 @@ pub fn fingerprint_file(path: &Path) -> Result<Fingerprint, String> {
             }
             last_loud = sample_index;
         }
-        sample_index += 1;
         total_sq += (sample as f64) * (sample as f64);
         total_count += 1;
         hop_sq += (sample as f64) * (sample as f64);
@@ -220,8 +219,8 @@ pub fn fingerprint_file(path: &Path) -> Result<Fingerprint, String> {
     let content_samples = first_loud
         .map(|first| last_loud.saturating_sub(first) + 1)
         .unwrap_or(0);
-    let content_seconds = (content_samples / (sample_rate as u64 * channels as u64))
-        .min(u32::MAX as u64) as u32;
+    let content_seconds =
+        (content_samples / (sample_rate as u64 * channels as u64)).min(u32::MAX as u64) as u32;
     if hop_count > 0 {
         envelope.push((hop_sq / hop_count as f64).sqrt() as f32);
     }
@@ -331,7 +330,9 @@ pub fn identify_prefix(
             return Ok(None);
         }
         match api_key.filter(|key| !key.trim().is_empty()) {
-            Some(key) => lookup_acoustid(key, &fingerprint.compressed, fingerprint.duration_seconds),
+            Some(key) => {
+                lookup_acoustid(key, &fingerprint.compressed, fingerprint.duration_seconds)
+            }
             None => Ok(None),
         }
     })();
@@ -343,13 +344,12 @@ fn prefix_bytes(path: &Path, seconds: u32) -> Result<Vec<u8>, String> {
     // 48 KiB/s covers a 384 kbps stream; the cap keeps a high-bitrate file
     // from making this expensive.
     let limit = (u64::from(seconds) * 48 * 1024).min(4 * 1024 * 1024) as usize;
-    let mut file =
-        fs::File::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
-    let mut buffer = vec![0u8; limit];
-    let read = file
-        .read(&mut buffer)
+    let file = fs::File::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    // A single `read` may return fewer bytes than are available.
+    let mut buffer = Vec::with_capacity(limit);
+    file.take(limit as u64)
+        .read_to_end(&mut buffer)
         .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    buffer.truncate(read);
     Ok(buffer)
 }
 
@@ -377,8 +377,9 @@ struct ApiRecording {
     title: Option<String>,
     artists: Option<Vec<ApiArtist>>,
     releasegroups: Option<Vec<ApiReleaseGroup>>,
-    /// Milliseconds in AcoustID's MusicBrainz metadata.
-    duration: Option<i64>,
+    /// The recording's length in seconds. AcoustID sends a whole number for
+    /// most recordings and a float such as `17.0` for some.
+    duration: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -445,11 +446,12 @@ fn parse_acoustid(json: &str) -> Result<Option<AcoustIdMatch>, String> {
         .and_then(|group| group.first_release_date.as_deref())
         .and_then(|date| date.get(..4))
         .and_then(|year| year.parse().ok());
-    // AcoustID reports the canonical length in milliseconds. A value under a
-    // second is not a usable song length; downstream code ignores it.
+    // AcoustID reports the canonical length in seconds. A missing, zero or
+    // non-finite value is not a usable song length.
     let expected_duration_seconds = recording
         .duration
-        .and_then(|value| (value > 0).then(|| (value / 1000).min(u32::MAX as i64) as u32));
+        .filter(|value| value.is_finite() && *value >= 1.0)
+        .map(|value| value.round().min(f64::from(u32::MAX)) as u32);
     Ok(Some(AcoustIdMatch {
         recording_id: recording.id,
         title: recording.title,
@@ -477,9 +479,25 @@ pub struct FingerprintReport {
     pub incomplete: usize,
     /// Recordings with a gap or level jump inside them.
     pub interrupted: usize,
-    /// Files whose AcoustID lookup failed; they have no sidecar and should be
-    /// retried.
+    /// Files whose AcoustID lookup failed. Their sidecar keeps the local
+    /// fingerprint with `lookup_failed` set, so a retry only repeats the
+    /// lookup (see [`needs_fingerprint`]).
     pub retry: Vec<PathBuf>,
+}
+
+/// Whether a recording still needs work: it has no sidecar yet, or its
+/// AcoustID lookup failed earlier and a key is now available to retry it.
+pub fn needs_fingerprint(path: &Path, has_key: bool) -> bool {
+    let sidecar = sidecar_path(path);
+    if !sidecar.exists() {
+        return true;
+    }
+    has_key && read_sidecar(&sidecar).is_some_and(|sidecar| sidecar.lookup_failed)
+}
+
+fn read_sidecar(path: &Path) -> Option<Sidecar> {
+    let text = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
 }
 
 /// Fingerprint a specific set of finished recordings.
@@ -488,11 +506,32 @@ pub fn fingerprint_paths(
     api_key: Option<&str>,
 ) -> Result<FingerprintReport, String> {
     let mut report = FingerprintReport::default();
+    let key = api_key.filter(|key| !key.trim().is_empty());
     for path in paths {
-        if !path.is_file() || !is_audio(path) || sidecar_path(path).exists() {
+        if !path.is_file() || !is_audio(path) {
             continue;
         }
-        let (written, incomplete, interrupted, retry) = fingerprint_one(path, api_key)?;
+        let sidecar = sidecar_path(path);
+        let outcome = if sidecar.exists() {
+            // Only a failed lookup is worth repeating, and only with a key.
+            let Some(key) = key else {
+                continue;
+            };
+            match read_sidecar(&sidecar) {
+                Some(existing) if existing.lookup_failed => {
+                    relookup(path, existing, |fingerprint, duration| {
+                        let result = lookup_acoustid(key, fingerprint, duration);
+                        // AcoustID allows about three requests per second.
+                        std::thread::sleep(Duration::from_millis(350));
+                        result
+                    })?
+                }
+                _ => continue,
+            }
+        } else {
+            fingerprint_one(path, api_key)?
+        };
+        let (written, incomplete, interrupted, retry) = outcome;
         if retry {
             report.retry.push(path.clone());
         }
@@ -511,6 +550,7 @@ pub fn fingerprint_paths(
 
 /// Fingerprint every audio file in `dir` that has no sidecar yet.
 pub fn scan_recordings(dir: &Path, api_key: Option<&str>) -> Result<FingerprintReport, String> {
+    let has_key = api_key.is_some_and(|key| !key.trim().is_empty());
     let entries = fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
     let paths: Vec<PathBuf> = entries
         .flatten()
@@ -518,7 +558,7 @@ pub fn scan_recordings(dir: &Path, api_key: Option<&str>) -> Result<FingerprintR
         .filter(|path| {
             path.is_file()
                 && is_audio(path)
-                && !sidecar_path(path).exists()
+                && needs_fingerprint(path, has_key)
                 && !crate::recording::incomplete_marker(path).exists()
         })
         .collect();
@@ -605,7 +645,45 @@ fn fingerprint_one(path: &Path, api_key: Option<&str>) -> Result<(bool, bool, bo
     let json = serde_json::to_string_pretty(&sidecar).map_err(|e| e.to_string())?;
     fs::write(sidecar_path(path), json)
         .map_err(|e| format!("cannot write the sidecar for {}: {e}", path.display()))?;
-    Ok((true, incomplete, interrupted, false))
+    Ok((true, incomplete, interrupted, retry))
+}
+
+/// Repeat a failed AcoustID lookup with the fingerprint already stored in the
+/// sidecar, so the audio is not decoded again. A lookup that still fails
+/// leaves the sidecar untouched and reports a retry; an answer (match or no
+/// match) clears `lookup_failed`.
+fn relookup(
+    path: &Path,
+    mut sidecar: Sidecar,
+    lookup: impl FnOnce(&str, u32) -> Result<Option<AcoustIdMatch>, String>,
+) -> Result<(bool, bool, bool, bool), String> {
+    let matched = match lookup(&sidecar.fingerprint, sidecar.duration_seconds) {
+        Ok(matched) => matched,
+        Err(e) => {
+            log::warn!("AcoustID lookup failed again for {}: {e}", path.display());
+            return Ok((false, false, false, true));
+        }
+    };
+    let content = sidecar.content_seconds.unwrap_or(0);
+    let expected = matched
+        .as_ref()
+        .and_then(|matched| matched.expected_duration_seconds);
+    sidecar.recording_id = matched.as_ref().and_then(|m| m.recording_id.clone());
+    sidecar.title = matched.as_ref().and_then(|m| m.title.clone());
+    sidecar.artist = matched.as_ref().and_then(|m| m.artist.clone());
+    sidecar.album = matched.as_ref().and_then(|m| m.album.clone());
+    sidecar.release_group_id = matched.as_ref().and_then(|m| m.release_group_id.clone());
+    sidecar.year = matched.as_ref().and_then(|m| m.year);
+    sidecar.score = matched.as_ref().and_then(|m| m.score);
+    sidecar.expected_duration_seconds = expected;
+    sidecar.match_percent =
+        expected.map(|expected| match_percent(sidecar.duration_seconds, content, expected));
+    sidecar.incomplete = is_incomplete(sidecar.duration_seconds, content, expected);
+    sidecar.lookup_failed = false;
+    let json = serde_json::to_string_pretty(&sidecar).map_err(|e| e.to_string())?;
+    fs::write(sidecar_path(path), json)
+        .map_err(|e| format!("cannot write the sidecar for {}: {e}", path.display()))?;
+    Ok((true, sidecar.incomplete, sidecar.interrupted, false))
 }
 
 /// Build the sliding-window profile and flag gaps or level jumps away from the
@@ -619,9 +697,7 @@ fn analyze_envelope(envelope: &[f32], hop_seconds: f32) -> WaveformProfile {
         };
     }
     let mut sorted = envelope.to_vec();
-    sorted.sort_by(|left, right| {
-        left.partial_cmp(right).unwrap_or(std::cmp::Ordering::Equal)
-    });
+    sorted.sort_by(|left, right| left.partial_cmp(right).unwrap_or(std::cmp::Ordering::Equal));
     let median = sorted[sorted.len() / 2];
     let threshold = (median * 0.1).max(0.005);
     let mut longest_gap = 0.0f32;
@@ -736,7 +812,11 @@ fn match_percent(recorded_seconds: u32, content_seconds: u32, expected: u32) -> 
 /// Whether the aligned content is materially shorter than the canonical
 /// length. The waveform trims leading and trailing silence first, so a file
 /// padded with silence is not judged by its raw duration.
-fn is_incomplete(recorded_seconds: u32, content_seconds: u32, expected_seconds: Option<u32>) -> bool {
+fn is_incomplete(
+    recorded_seconds: u32,
+    content_seconds: u32,
+    expected_seconds: Option<u32>,
+) -> bool {
     let Some(expected) = expected_seconds.filter(|expected| *expected > 0) else {
         return false;
     };
@@ -860,7 +940,7 @@ fn wish_wants(
     let label = format!("{artist} - {title}");
     crate::metadata::wish_matches_with_format(wishes, &label, None)
         .iter()
-        .any(|wish| wish.action.eq_ignore_ascii_case("record"))
+        .any(|wish| wish.records())
 }
 
 /// Fingerprint metadata-less wishlist recordings, then keep the ones whose
@@ -931,8 +1011,8 @@ pub fn verify_wishes(
             title: matched.as_ref().and_then(|m| m.title.clone()),
             artist: matched.as_ref().and_then(|m| m.artist.clone()),
             album: matched.as_ref().and_then(|m| m.album.clone()),
-        release_group_id: matched.as_ref().and_then(|m| m.release_group_id.clone()),
-        year: matched.as_ref().and_then(|m| m.year),
+            release_group_id: matched.as_ref().and_then(|m| m.release_group_id.clone()),
+            year: matched.as_ref().and_then(|m| m.year),
             score: matched.as_ref().and_then(|m| m.score),
             expected_duration_seconds: expected,
             content_seconds: Some(fingerprint.content_seconds),
@@ -971,6 +1051,70 @@ pub fn verify_wishes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn failed_sidecar(dir: &Path) -> PathBuf {
+        let audio = dir.join("song.mp3");
+        fs::write(&audio, b"audio").unwrap();
+        let sidecar = Sidecar {
+            duration_seconds: 200,
+            fingerprint: "AQAAstored".to_string(),
+            content_seconds: Some(198),
+            lookup_failed: true,
+            ..Default::default()
+        };
+        fs::write(
+            sidecar_path(&audio),
+            serde_json::to_string(&sidecar).unwrap(),
+        )
+        .unwrap();
+        audio
+    }
+
+    #[test]
+    fn a_failed_lookup_is_retried_from_the_stored_fingerprint() {
+        let dir = temp_dir("relookup");
+        let audio = failed_sidecar(&dir);
+        assert!(needs_fingerprint(&audio, true));
+        assert!(
+            !needs_fingerprint(&audio, false),
+            "no key, nothing to retry"
+        );
+
+        let stored = read_sidecar(&sidecar_path(&audio)).unwrap();
+        let mut seen = None;
+        let outcome = relookup(&audio, stored, |fingerprint, duration| {
+            seen = Some((fingerprint.to_string(), duration));
+            Ok(Some(AcoustIdMatch {
+                recording_id: Some("rec-1".into()),
+                title: Some("Song".into()),
+                artist: Some("Artist".into()),
+                expected_duration_seconds: Some(200),
+                score: Some(0.9),
+                ..Default::default()
+            }))
+        })
+        .unwrap();
+        assert_eq!(seen, Some(("AQAAstored".to_string(), 200)));
+        assert_eq!(outcome, (true, false, false, false));
+        let updated = read_sidecar(&sidecar_path(&audio)).unwrap();
+        assert!(!updated.lookup_failed);
+        assert_eq!(updated.recording_id.as_deref(), Some("rec-1"));
+        assert_eq!(updated.fingerprint, "AQAAstored");
+        assert!(!needs_fingerprint(&audio, true));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_lookup_that_fails_again_keeps_the_sidecar_and_asks_for_a_retry() {
+        let dir = temp_dir("relookup-again");
+        let audio = failed_sidecar(&dir);
+        let stored = read_sidecar(&sidecar_path(&audio)).unwrap();
+        let outcome = relookup(&audio, stored, |_, _| Err("offline".into())).unwrap();
+        assert_eq!(outcome, (false, false, false, true));
+        assert!(read_sidecar(&sidecar_path(&audio)).unwrap().lookup_failed);
+        assert!(needs_fingerprint(&audio, true));
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     fn temp_dir(name: &str) -> PathBuf {
         let mut dir = std::env::temp_dir();
@@ -1054,7 +1198,7 @@ mod tests {
               "title": "Bohemian Rhapsody",
               "artists": [{"name": "Queen"}],
               "releasegroups": [{"id": "rg-1", "title": "A Night at the Opera", "first-release-date": "1975-11-21"}],
-              "duration": 355000
+              "duration": 355
             }]
           }]
         }"#;
@@ -1082,20 +1226,29 @@ mod tests {
         let json = r#"{"status":"ok","results":[{
             "id": "abc",
             "score": 0.2,
-            "recordings": [{"id": "r1", "title": "Wrong Song", "duration": 200000}]
+            "recordings": [{"id": "r1", "title": "Wrong Song", "duration": 200}]
         }]}"#;
         assert!(parse_acoustid(json).unwrap().is_none());
     }
 
     #[test]
-    fn reads_acoustid_duration_as_milliseconds() {
+    fn reads_acoustid_duration_as_seconds_even_when_fractional() {
+        // A real response that used to fail with "expected i64".
         let json = r#"{"status":"ok","results":[{
             "id": "abc",
             "score": 0.9,
-            "recordings": [{"id": "r1", "title": "Short", "duration": 9500}]
+            "recordings": [{"id": "r1", "title": "Short", "duration": 17.0}]
         }]}"#;
         let matched = parse_acoustid(json).unwrap().unwrap();
-        assert_eq!(matched.expected_duration_seconds, Some(9));
+        assert_eq!(matched.expected_duration_seconds, Some(17));
+
+        let json = r#"{"status":"ok","results":[{
+            "id": "abc",
+            "score": 0.9,
+            "recordings": [{"id": "r1", "title": "Song", "duration": 213}]
+        }]}"#;
+        let matched = parse_acoustid(json).unwrap().unwrap();
+        assert_eq!(matched.expected_duration_seconds, Some(213));
     }
 
     #[test]
@@ -1161,11 +1314,7 @@ mod tests {
         fs::write(&small, b"short").unwrap();
         fs::write(&large, b"a much longer recording").unwrap();
         fs::write(&other, b"different song").unwrap();
-        for (path, id) in [
-            (&small, "song-1"),
-            (&large, "song-1"),
-            (&other, "song-2"),
-        ] {
+        for (path, id) in [(&small, "song-1"), (&large, "song-1"), (&other, "song-2")] {
             let sidecar = Sidecar {
                 recording_id: Some(id.to_string()),
                 ..Default::default()

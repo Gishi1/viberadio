@@ -96,11 +96,7 @@ pub struct Coordinator {
 }
 
 impl Coordinator {
-    pub fn start(
-        control: PlayerControl,
-        state: CoordinatorState,
-        db_path: Option<String>,
-    ) -> Self {
+    pub fn start(control: PlayerControl, state: CoordinatorState, db_path: Option<String>) -> Self {
         let state = Arc::new(Mutex::new(state));
         let worker_state = Arc::clone(&state);
         let stop = Arc::new(AtomicBool::new(false));
@@ -126,18 +122,19 @@ impl Coordinator {
                         .unwrap_or_else(|e| e.into_inner())
                         .clone();
                     if snapshot.enabled {
-                        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            tick(
-                                &control,
-                                &worker_state,
-                                &mut scheduler,
-                                &mut recordings,
-                                &worker_finishers,
-                                &tx,
-                                &snapshot,
-                                db.as_ref(),
-                            );
-                        }));
+                        let outcome =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                tick(
+                                    &control,
+                                    &worker_state,
+                                    &mut scheduler,
+                                    &mut recordings,
+                                    &worker_finishers,
+                                    &tx,
+                                    &snapshot,
+                                    db.as_ref(),
+                                );
+                            }));
                         if outcome.is_err() {
                             log::error!("coordinator tick panicked; continuing");
                             let _ = tx.send(CoordinatorEvent::Status(
@@ -190,12 +187,8 @@ impl Drop for Coordinator {
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
-        let finishers = std::mem::take(
-            &mut *self
-                .finishers
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()),
-        );
+        let finishers =
+            std::mem::take(&mut *self.finishers.lock().unwrap_or_else(|e| e.into_inner()));
         for handle in finishers {
             let _ = handle.join();
         }
@@ -266,35 +259,20 @@ fn tick(
         };
         let tag_format = snapshot.tag_formats.get(&station.id).map(String::as_str);
 
-        // Split a scheduled recording at each title, even while hidden.
-        for (id, station_id) in recordings.iter() {
-            if *station_id != station.id {
-                continue;
-            }
-            let format = tag_format
-                .map(str::to_string)
-                .unwrap_or_else(|| metadata::default_tag_format(&event.title).to_string());
-            let tag = metadata::split_title(&event.title, &format);
-            control.set_recording_track(*id, tag.artist.as_deref(), tag.title.as_deref());
-        }
+        // Recordings split themselves at each title: the stream's download
+        // thread hands every new title to its recorder with the recording's
+        // tag format, even while the window is hidden. Sending a second track
+        // event from here would split the file twice.
 
         // Match wishes against a watched station's title.
         if !station.watched || snapshot.wishlist.is_empty() {
             continue;
         }
-        if metadata::title_is_ignored_with_format(
-            &snapshot.ignore_list,
-            &event.title,
-            tag_format,
-        ) {
+        if metadata::title_is_ignored_with_format(&snapshot.ignore_list, &event.title, tag_format) {
             continue;
         }
-        let hits =
-            metadata::wish_matches_with_format(&snapshot.wishlist, &event.title, tag_format);
-        if !hits
-            .iter()
-            .any(|entry| entry.action.eq_ignore_ascii_case("record"))
-        {
+        let hits = metadata::wish_matches_with_format(&snapshot.wishlist, &event.title, tag_format);
+        if !hits.iter().any(|entry| entry.records()) {
             continue;
         }
         let watch_id = control
@@ -312,12 +290,18 @@ fn tick(
         config.wishlist = snapshot.wishlist.clone();
         config.tag_format = tag_format.map(str::to_string);
         config.one_shot = false;
+        // Label the first file exactly as the recorder will label later
+        // titles, so the next title change is compared like for like.
+        let tag = metadata::split_title(
+            &event.title,
+            tag_format.unwrap_or_else(|| metadata::default_tag_format(&event.title)),
+        );
         match control.promote_watch(
             watch_id,
             config,
             station.name.clone(),
-            None,
-            Some(&event.title),
+            tag.artist.as_deref(),
+            tag.title.as_deref(),
         ) {
             Ok(true) => {
                 recordings.insert(watch_id, station.id);
@@ -347,7 +331,11 @@ fn tick(
     if !result.marks.is_empty() {
         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
         for (id, at) in &result.marks {
-            if let Some(schedule) = guard.schedules.iter_mut().find(|schedule| schedule.id == *id) {
+            if let Some(schedule) = guard
+                .schedules
+                .iter_mut()
+                .find(|schedule| schedule.id == *id)
+            {
                 schedule.last_fired_at = Some(*at);
             }
         }
@@ -431,6 +419,7 @@ fn tick(
                             };
                             config.one_shot = false;
                             config.keep_short = snapshot.wishlist_only;
+                            config.tag_format = snapshot.tag_formats.get(&station.id).cloned();
                             if !snapshot.wishlist_only {
                                 config.wishlist.clear();
                             }
@@ -445,12 +434,7 @@ fn tick(
                         }
                     }
                 }
-                scheduler.attach(
-                    schedule_id,
-                    Some(playback_id),
-                    owns_stream,
-                    owns_recording,
-                );
+                scheduler.attach(schedule_id, Some(playback_id), owns_stream, owns_recording);
                 let _ = tx.send(CoordinatorEvent::Started {
                     station_id,
                     playback_id,
@@ -483,10 +467,7 @@ fn tick(
         let _ = tx.send(CoordinatorEvent::Status(message));
     }
 
-    state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .active_count = scheduler.active_count();
+    state.lock().unwrap_or_else(|e| e.into_inner()).active_count = scheduler.active_count();
 }
 
 /// Stop a stream/recording owned by a schedule. A summary already produced by

@@ -85,7 +85,7 @@ const READ_STALL_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// User agent sent to stations that reject unknown clients.
-const USER_AGENT: &str = "VibeRadio/0.1";
+const USER_AGENT: &str = crate::USER_AGENT;
 
 /// Redirect hops followed before a fetch gives up.
 const MAX_REDIRECTS: u32 = 5;
@@ -264,10 +264,7 @@ fn choose_output<T>(
         Err(e) => match requested {
             Some(_) => match open(None) {
                 Ok(output) => (Some(output), OutputChoice::FellBack(e)),
-                Err(default_error) => (
-                    None,
-                    OutputChoice::Failed(format!("{e}; {default_error}")),
-                ),
+                Err(default_error) => (None, OutputChoice::Failed(format!("{e}; {default_error}"))),
             },
             None => (None, OutputChoice::Failed(e)),
         },
@@ -275,6 +272,21 @@ fn choose_output<T>(
 }
 
 /// Open an output stream on the named device, or on the system default.
+/// Whether a stream error came from this machine's audio output rather than
+/// the station. Such a failure must not count towards marking a station
+/// broken: every station fails the same way until the device is back.
+pub fn is_output_error(message: &str) -> bool {
+    [
+        "cannot open the default output device",
+        "cannot open output device",
+        "cannot list output devices",
+        "no audio output device",
+        "output device \"",
+    ]
+    .iter()
+    .any(|prefix| message.starts_with(prefix))
+}
+
 fn open_output(name: Option<&str>) -> Result<(OutputStream, OutputStreamHandle), String> {
     let host = cpal::default_host();
     let requested = name.filter(|name| !name.is_empty());
@@ -303,24 +315,17 @@ pub struct TitleEvent {
     pub title: String,
 }
 
-/// Handle to the playback engine. Cheap to clone? No: one handle owns the
-/// controller thread; the app keeps it in a single field.
+/// Owner of the playback engine. Exactly one exists; it owns the audio
+/// controller thread and the output device, and shuts both down on drop.
+///
+/// Everything that only touches streams lives on [`PlayerControl`], which
+/// `RadioPlayer` dereferences to, so the UI and the background coordinator
+/// share one implementation instead of two copies that drift apart.
 pub struct RadioPlayer {
-    tx: Arc<Mutex<Sender<AudioCommand>>>,
-    streams: Arc<Mutex<BTreeMap<PlaybackId, Arc<StreamShared>>>>,
-    next_id: Arc<AtomicU64>,
-    active: Arc<AtomicU64>,
-    revision: Arc<AtomicU64>,
-    device_error: Arc<Mutex<Option<String>>>,
+    control: PlayerControl,
     /// Non-fatal startup message, e.g. a remembered device that disappeared.
     device_notice: Arc<Mutex<Option<String>>>,
-    /// Decoded-audio buffer in seconds for streams opened from now on.
-    stream_seconds: Arc<AtomicU32>,
     controller: Mutex<Option<JoinHandle<()>>>,
-    /// Global Dynamic Boost preset, shared by every stream worker.
-    dsp_preset: Arc<AtomicU32>,
-    /// Title events for the background coordinator.
-    titles: Arc<Mutex<VecDeque<TitleEvent>>>,
 }
 
 impl RadioPlayer {
@@ -337,7 +342,6 @@ impl RadioPlayer {
             Arc::new(Mutex::new(BTreeMap::new()));
         let device_error = Arc::new(Mutex::new(None));
         let device_notice = Arc::new(Mutex::new(None));
-        let revision = Arc::new(AtomicU64::new(0));
 
         let controller_streams = Arc::clone(&streams);
         let controller_error = Arc::clone(&device_error);
@@ -361,72 +365,26 @@ impl RadioPlayer {
         let _ = ready_rx.recv_timeout(Duration::from_secs(3));
 
         Self {
-            tx: Arc::new(Mutex::new(tx)),
-            streams,
-            next_id: Arc::new(AtomicU64::new(1)),
-            active: Arc::new(AtomicU64::new(0)),
-            revision,
-            device_error,
+            control: PlayerControl {
+                tx: Arc::new(Mutex::new(tx)),
+                streams,
+                next_id: Arc::new(AtomicU64::new(1)),
+                active: Arc::new(AtomicU64::new(0)),
+                revision: Arc::new(AtomicU64::new(0)),
+                device_error,
+                stream_seconds: Arc::new(AtomicU32::new(DEFAULT_STREAM_BUFFER_SECS)),
+                dsp_preset: Arc::new(AtomicU32::new(DspPreset::Off as u32)),
+                titles: Arc::new(Mutex::new(VecDeque::new())),
+            },
             device_notice,
-            stream_seconds: Arc::new(AtomicU32::new(DEFAULT_STREAM_BUFFER_SECS)),
             controller: Mutex::new(Some(controller)),
-            dsp_preset: Arc::new(AtomicU32::new(DspPreset::Off as u32)),
-            titles: Arc::new(Mutex::new(VecDeque::new())),
         }
     }
 
-    /// Start a stream instance and return its handle.
-    pub fn play_stream(&self, request: PlayRequest) -> PlaybackId {
-        if let Some(stream_id) = request.stream_id {
-            log::debug!("starting library stream {stream_id}");
-        }
-        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        let shared = Arc::new(StreamShared::new_with_buffer(
-            id,
-            &request,
-            self.device_error.lock().unwrap_or_else(|e| e.into_inner()).clone(),
-            Arc::clone(&self.revision),
-            Arc::clone(&self.dsp_preset),
-            Arc::clone(&self.stream_seconds),
-            Arc::clone(&self.titles),
-        ));
-        self.streams.lock().unwrap_or_else(|e| e.into_inner()).insert(id, Arc::clone(&shared));
-        if !request.record_only {
-            self.active.store(id, Ordering::SeqCst);
-        }
-        self.bump();
-
-        let sent = self.tx.lock().map(|tx| {
-            tx.send(AudioCommand::Start {
-                id,
-                request,
-                shared: Arc::clone(&shared),
-            })
-        });
-        match sent {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => shared.finish_error(format!("audio controller is not running: {e}")),
-            Err(_) => shared.finish_error("audio controller lock is poisoned".to_string()),
-        }
-        id
-    }
-
-    /// Stop one stream instance. The entry disappears from [`Self::streams`]
-    /// immediately; the worker drops its sink and cancels the download.
-    pub fn stop_stream(&self, id: PlaybackId) {
-        if let Some(shared) = self.streams.lock().unwrap_or_else(|e| e.into_inner()).remove(&id) {
-            shared.cancel();
-        }
-        self.repick_active();
-        self.bump();
-    }
-
-    pub fn stop_all(&self) {
-        let ids: Vec<PlaybackId> = self.streams.lock().unwrap_or_else(|e| e.into_inner()).keys().copied().collect();
-        for id in &ids {
-            self.stop_stream(*id);
-        }
-        self.active.store(0, Ordering::SeqCst);
+    /// A cloneable handle for a background worker that must start and stop
+    /// streams without touching the UI.
+    pub fn control(&self) -> PlayerControl {
+        self.control.clone()
     }
 
     /// Enumerate the host's output devices, for the Settings list.
@@ -452,12 +410,11 @@ impl RadioPlayer {
     /// use and the switch may complete later.
     pub fn set_output_device(&self, name: Option<String>) -> Result<Option<String>, String> {
         let (reply, reply_rx) = mpsc::channel();
-        let sent = self.tx.lock().map(|tx| {
-            tx.send(AudioCommand::SetDevice {
-                name,
-                reply,
-            })
-        });
+        let sent = self
+            .control
+            .tx
+            .lock()
+            .map(|tx| tx.send(AudioCommand::SetDevice { name, reply }));
         match sent {
             Ok(Ok(())) => {}
             Ok(Err(e)) => return Err(format!("audio controller is not running: {e}")),
@@ -476,224 +433,42 @@ impl RadioPlayer {
             .unwrap_or_else(|e| e.into_inner())
             .take()
     }
-
-    /// Decoded-audio buffer for streams opened from now on.
-    pub fn set_stream_buffer(&self, seconds: u32) {
-        let seconds = seconds.clamp(MIN_STREAM_BUFFER_SECS, MAX_STREAM_BUFFER_SECS);
-        self.stream_seconds.store(seconds, Ordering::Relaxed);
-    }
-
-    fn repick_active(&self) {
-        let current = self.active.load(Ordering::SeqCst);
-        let streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
-        if streams.contains_key(&current) {
-            return;
-        }
-        let next = streams
-            .iter()
-            .rev()
-            .find(|(_, shared)| !shared.record_only())
-            .map(|(id, _)| *id)
-            .unwrap_or(0);
-        self.active.store(next, Ordering::SeqCst);
-    }
-
-    pub fn set_stream_volume(&self, id: PlaybackId, volume: f32) {
-        let volume = volume.clamp(0.0, 1.0);
-        if let Some(shared) = self.streams.lock().unwrap_or_else(|e| e.into_inner()).get(&id) {
-            shared.set_volume(volume);
-        }
-    }
-
-    pub fn set_stream_gain(&self, id: PlaybackId, gain_db: f32) {
-        if let Some(shared) = self.streams.lock().unwrap_or_else(|e| e.into_inner()).get(&id) {
-            shared.set_gain_db(gain_db);
-        }
-    }
-
-    pub fn set_dsp_preset(&self, preset: DspPreset) {
-        self.dsp_preset.store(preset as u32, Ordering::Relaxed);
-        self.bump();
-    }
-
-    pub fn start_recording(
-        &self,
-        id: PlaybackId,
-        config: RecordingConfig,
-        station: String,
-    ) -> std::io::Result<()> {
-        let shared = self
-            .streams
-            .lock()
-            .unwrap()
-            .get(&id)
-            .cloned()
-            .ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::NotFound, "stream is not open")
-            })?;
-        shared.start_recording(config, station)
-    }
-
-    /// Start a recording from a watched stream's rolling buffer, so the file
-    /// includes the song from its title mark.
-    pub fn promote_watch(
-        &self,
-        id: PlaybackId,
-        config: crate::recording::RecordingConfig,
-        station: String,
-        artist: Option<&str>,
-        title: Option<&str>,
-    ) -> std::io::Result<bool> {
-        let shared = self
-            .streams
-            .lock()
-            .unwrap()
-            .get(&id)
-            .cloned()
-            .ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::NotFound, "stream is not open")
-            })?;
-        shared.promote_watch(config, station, artist, title)
-    }
-
-    /// Resize the watch buffer of a running watched stream.
-    pub fn set_watch_capacity(&self, id: PlaybackId, bytes: usize) {
-        if let Some(shared) = self.streams.lock().unwrap_or_else(|e| e.into_inner()).get(&id).cloned() {
-            shared.set_watch_capacity(bytes);
-        }
-    }
-
-    /// Hand a new wishlist to a recording that is already running, so a wish
-    /// added mid-song is honored at the next track boundary.
-    pub fn set_recording_wishlist(
-        &self,
-        id: PlaybackId,
-        wishlist: Vec<crate::metadata::WishEntry>,
-    ) {
-        if let Some(shared) = self.streams.lock().unwrap_or_else(|e| e.into_inner()).get(&id).cloned() {
-            shared.set_recording_wishlist(wishlist);
-        }
-    }
-
-    /// Mark a running recording as one-shot, so it stops after this track.
-    pub fn set_recording_one_shot(&self, id: PlaybackId) {
-        if let Some(shared) = self.streams.lock().unwrap_or_else(|e| e.into_inner()).get(&id).cloned() {
-            shared.set_recording_one_shot();
-        }
-    }
-
-    /// Finalize a recording whose writer stopped itself (a one-shot capture).
-    /// Returns true when a recording was taken.
-    pub fn take_self_finished_recording(&self, id: PlaybackId) -> bool {
-        self.streams
-            .lock()
-            .unwrap()
-            .get(&id)
-            .cloned()
-            .map(|shared| shared.take_self_finished_recording())
-            .unwrap_or(false)
-    }
-
-    /// Close the recording and return a join handle, so the UI can poll instead
-    /// of waiting for a slow disk.
-    pub fn stop_recording_async(&self, id: PlaybackId) -> Option<JoinHandle<RecordedSummary>> {        let shared = self.streams.lock().unwrap_or_else(|e| e.into_inner()).get(&id).cloned()?;
-        shared.stop_recording_async()
-    }
-
-    /// Summary of a recording closed by the stream's terminal path.
-    pub fn take_finished_recording(&self, id: PlaybackId) -> Option<RecordedSummary> {
-        let shared = self.streams.lock().unwrap_or_else(|e| e.into_inner()).get(&id).cloned()?;
-        shared.take_finished_recording()
-    }
-
-    pub fn set_recording_track(
-        &self,
-        id: PlaybackId,
-        artist: Option<&str>,
-        title: Option<&str>,
-    ) {
-        if let Some(shared) = self.streams.lock().unwrap_or_else(|e| e.into_inner()).get(&id) {
-            shared.set_recording_track(artist, title);
-        }
-    }
-
-    /// Correct the open split file after a catalog lookup recovered the artist.
-    pub fn retitle_recording(&self, id: PlaybackId, from: &str, artist: &str, title: &str) {
-        if let Some(shared) = self.streams.lock().unwrap_or_else(|e| e.into_inner()).get(&id) {
-            shared.retitle_recording(from, artist, title);
-        }
-    }
-
-    /// Close the current split file at the expected end of its track.
-    pub fn set_recording_boundary(&self, id: PlaybackId) {
-        if let Some(shared) = self.streams.lock().unwrap_or_else(|e| e.into_inner()).get(&id) {
-            shared.recording_boundary();
-        }
-    }
-
-    /// Files that closed while the recording kept running.
-    pub fn take_completed_recordings(&self, id: PlaybackId) -> Vec<CompletedFile> {
-        if let Some(shared) = self.streams.lock().unwrap_or_else(|e| e.into_inner()).get(&id) {
-            shared.take_completed_recordings()
-        } else {
-            Vec::new()
-        }
-    }
-
-    /// Path of the split file being written, if the stream is recording.
-    pub fn current_recording_path(&self, id: PlaybackId) -> Option<std::path::PathBuf> {
-        if let Some(shared) = self.streams.lock().unwrap_or_else(|e| e.into_inner()).get(&id) {
-            shared.current_recording_path()
-        } else {
-            None
-        }
-    }
-
-    fn bump(&self) {
-        self.revision.fetch_add(1, Ordering::SeqCst);
-    }
-
-    /// Cheap coherent view for one UI frame.
-    pub fn snapshot(&self) -> EngineSnapshot {
-        // Read membership and the active pointer under one registry lock, so a
-        // frame cannot show "Idle" next to a non-empty stream list.
-        let (streams, active_id) = {
-            let registry = self.streams.lock().unwrap_or_else(|e| e.into_inner());
-            let active_id = self.active.load(Ordering::SeqCst);
-            let streams: Vec<StreamSnapshot> =
-                registry.values().map(|stream| stream.snapshot()).collect();
-            (streams, active_id)
-        };
-        let active = streams.iter().find(|stream| stream.id == active_id).cloned();
-        let revision = self.revision.load(Ordering::SeqCst);
-        EngineSnapshot {
-            revision,
-            active,
-            streams,
-        }
-    }
-
-    /// Make `id` the active stream. Returns false when the stream is gone.
-    pub fn set_active(&self, id: PlaybackId) -> bool {
-        let streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(shared) = streams.get(&id) {
-            if shared.record_only() {
-                return false;
-            }
-            self.active.store(id, Ordering::SeqCst);
-            drop(streams);
-            self.bump();
-            true
-        } else {
-            false
-        }
-    }
-
 }
 
-/// A cloneable engine handle for the background coordinator. It shares the
-/// same streams, command channel and title queue as [`RadioPlayer`], but does
-/// not own the audio controller thread.
+impl std::ops::Deref for RadioPlayer {
+    type Target = PlayerControl;
+
+    fn deref(&self) -> &PlayerControl {
+        &self.control
+    }
+}
+
+impl Default for RadioPlayer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for RadioPlayer {
+    fn drop(&mut self) {
+        self.stop_all();
+        if let Ok(tx) = self.control.tx.lock() {
+            let _ = tx.send(AudioCommand::Shutdown);
+        }
+        if let Some(controller) = self
+            .controller
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = controller.join();
+        }
+    }
+}
+
+/// A cloneable engine handle. The UI reaches it through [`RadioPlayer`]; the
+/// background coordinator holds its own clone. Every clone shares the same
+/// streams, command channel and title queue, but none owns the controller.
 #[derive(Clone)]
 pub struct PlayerControl {
     tx: Arc<Mutex<Sender<AudioCommand>>>,
@@ -702,44 +477,57 @@ pub struct PlayerControl {
     active: Arc<AtomicU64>,
     revision: Arc<AtomicU64>,
     device_error: Arc<Mutex<Option<String>>>,
+    /// Decoded-audio buffer in seconds for streams opened from now on.
     stream_seconds: Arc<AtomicU32>,
+    /// Global Dynamic Boost preset, shared by every stream worker.
     dsp_preset: Arc<AtomicU32>,
+    /// Title events for the background coordinator.
     titles: Arc<Mutex<VecDeque<TitleEvent>>>,
 }
 
 impl PlayerControl {
-    pub fn snapshot(&self) -> EngineSnapshot {
-        let (streams, active_id) = {
-            let registry = self.streams.lock().unwrap_or_else(|e| e.into_inner());
-            let active_id = self.active.load(Ordering::SeqCst);
-            let streams: Vec<StreamSnapshot> =
-                registry.values().map(|stream| stream.snapshot()).collect();
-            (streams, active_id)
-        };
-        let active = streams.iter().find(|stream| stream.id == active_id).cloned();
-        EngineSnapshot {
-            revision: self.revision.load(Ordering::SeqCst),
-            active,
-            streams,
-        }
+    fn registry(&self) -> std::sync::MutexGuard<'_, BTreeMap<PlaybackId, Arc<StreamShared>>> {
+        self.streams.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// The shared state of one open stream.
+    fn stream(&self, id: PlaybackId) -> Option<Arc<StreamShared>> {
+        self.registry().get(&id).cloned()
+    }
+
+    fn open_stream(&self, id: PlaybackId) -> std::io::Result<Arc<StreamShared>> {
+        self.stream(id)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "stream is not open"))
+    }
+
+    fn bump(&self) {
+        self.revision.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Start a stream instance and return its handle.
     pub fn play_stream(&self, request: PlayRequest) -> PlaybackId {
+        if let Some(stream_id) = request.stream_id {
+            log::debug!("starting library stream {stream_id}");
+        }
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let shared = Arc::new(StreamShared::new_with_buffer(
             id,
             &request,
-            self.device_error.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            self.device_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
             Arc::clone(&self.revision),
             Arc::clone(&self.dsp_preset),
             Arc::clone(&self.stream_seconds),
             Arc::clone(&self.titles),
         ));
-        self.streams.lock().unwrap_or_else(|e| e.into_inner()).insert(id, Arc::clone(&shared));
+        self.registry().insert(id, Arc::clone(&shared));
         if !request.record_only {
             self.active.store(id, Ordering::SeqCst);
         }
-        self.revision.fetch_add(1, Ordering::SeqCst);
+        self.bump();
+
         let sent = self.tx.lock().map(|tx| {
             tx.send(AudioCommand::Start {
                 id,
@@ -755,17 +543,33 @@ impl PlayerControl {
         id
     }
 
+    /// Stop one stream instance. The entry disappears from the snapshot
+    /// immediately; the worker drops its sink and cancels the download.
     pub fn stop_stream(&self, id: PlaybackId) {
-        if let Some(shared) = self.streams.lock().unwrap_or_else(|e| e.into_inner()).remove(&id) {
+        if let Some(shared) = self.registry().remove(&id) {
             shared.cancel();
         }
         self.repick_active();
-        self.revision.fetch_add(1, Ordering::SeqCst);
+        self.bump();
+    }
+
+    pub fn stop_all(&self) {
+        let ids: Vec<PlaybackId> = self.registry().keys().copied().collect();
+        for id in ids {
+            self.stop_stream(id);
+        }
+        self.active.store(0, Ordering::SeqCst);
+    }
+
+    /// Decoded-audio buffer for streams opened from now on.
+    pub fn set_stream_buffer(&self, seconds: u32) {
+        let seconds = seconds.clamp(MIN_STREAM_BUFFER_SECS, MAX_STREAM_BUFFER_SECS);
+        self.stream_seconds.store(seconds, Ordering::Relaxed);
     }
 
     fn repick_active(&self) {
         let current = self.active.load(Ordering::SeqCst);
-        let streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+        let streams = self.registry();
         if streams.contains_key(&current) {
             return;
         }
@@ -778,24 +582,76 @@ impl PlayerControl {
         self.active.store(next, Ordering::SeqCst);
     }
 
+    /// Make `id` the active stream. Returns false when the stream is gone.
+    pub fn set_active(&self, id: PlaybackId) -> bool {
+        let streams = self.registry();
+        match streams.get(&id) {
+            Some(shared) if !shared.record_only() => {
+                self.active.store(id, Ordering::SeqCst);
+                drop(streams);
+                self.bump();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn set_stream_volume(&self, id: PlaybackId, volume: f32) {
+        if let Some(shared) = self.stream(id) {
+            shared.set_volume(volume.clamp(0.0, 1.0));
+        }
+    }
+
+    pub fn set_stream_gain(&self, id: PlaybackId, gain_db: f32) {
+        if let Some(shared) = self.stream(id) {
+            shared.set_gain_db(gain_db);
+        }
+    }
+
+    pub fn set_dsp_preset(&self, preset: DspPreset) {
+        self.dsp_preset.store(preset as u32, Ordering::Relaxed);
+        self.bump();
+    }
+
+    /// Cheap coherent view for one UI frame.
+    pub fn snapshot(&self) -> EngineSnapshot {
+        // Read membership and the active pointer under one registry lock, so a
+        // frame cannot show "Idle" next to a non-empty stream list.
+        let (streams, active_id) = {
+            let registry = self.registry();
+            let active_id = self.active.load(Ordering::SeqCst);
+            let streams: Vec<StreamSnapshot> =
+                registry.values().map(|stream| stream.snapshot()).collect();
+            (streams, active_id)
+        };
+        let active = streams
+            .iter()
+            .find(|stream| stream.id == active_id)
+            .cloned();
+        EngineSnapshot {
+            revision: self.revision.load(Ordering::SeqCst),
+            active,
+            streams,
+        }
+    }
+
+    /// Drain title events for the coordinator.
+    pub fn take_titles(&self) -> Vec<TitleEvent> {
+        let mut queue = self.titles.lock().unwrap_or_else(|e| e.into_inner());
+        queue.drain(..).collect()
+    }
+
     pub fn start_recording(
         &self,
         id: PlaybackId,
         config: RecordingConfig,
         station: String,
     ) -> std::io::Result<()> {
-        let shared = self
-            .streams
-            .lock()
-            .unwrap()
-            .get(&id)
-            .cloned()
-            .ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::NotFound, "stream is not open")
-            })?;
-        shared.start_recording(config, station)
+        self.open_stream(id)?.start_recording(config, station)
     }
 
+    /// Start a recording from a watched stream's rolling buffer, so the file
+    /// includes the song from its title mark.
     pub fn promote_watch(
         &self,
         id: PlaybackId,
@@ -804,74 +660,84 @@ impl PlayerControl {
         artist: Option<&str>,
         title: Option<&str>,
     ) -> std::io::Result<bool> {
-        let shared = self
-            .streams
-            .lock()
-            .unwrap()
-            .get(&id)
-            .cloned()
-            .ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::NotFound, "stream is not open")
-            })?;
-        shared.promote_watch(config, station, artist, title)
+        self.open_stream(id)?
+            .promote_watch(config, station, artist, title)
     }
 
+    /// Resize the watch buffer of a running watched stream.
+    pub fn set_watch_capacity(&self, id: PlaybackId, bytes: usize) {
+        if let Some(shared) = self.stream(id) {
+            shared.set_watch_capacity(bytes);
+        }
+    }
+
+    /// Hand a new wishlist to a recording that is already running, so a wish
+    /// added mid-song is honored at the next track boundary.
+    pub fn set_recording_wishlist(
+        &self,
+        id: PlaybackId,
+        wishlist: Vec<crate::metadata::WishEntry>,
+    ) {
+        if let Some(shared) = self.stream(id) {
+            shared.set_recording_wishlist(wishlist);
+        }
+    }
+
+    /// Mark a running recording as one-shot, so it stops after this track.
+    pub fn set_recording_one_shot(&self, id: PlaybackId) {
+        if let Some(shared) = self.stream(id) {
+            shared.set_recording_one_shot();
+        }
+    }
+
+    /// Finalize a recording whose writer stopped itself (a one-shot capture).
+    /// Returns true when a recording was taken.
+    pub fn take_self_finished_recording(&self, id: PlaybackId) -> bool {
+        self.stream(id)
+            .is_some_and(|shared| shared.take_self_finished_recording())
+    }
+
+    /// Close the recording and return a join handle, so the UI can poll instead
+    /// of waiting for a slow disk.
     pub fn stop_recording_async(&self, id: PlaybackId) -> Option<JoinHandle<RecordedSummary>> {
-        let shared = self.streams.lock().unwrap_or_else(|e| e.into_inner()).get(&id).cloned()?;
-        shared.stop_recording_async()
+        self.stream(id)?.stop_recording_async()
+    }
+
+    /// Summary of a recording closed by the stream's terminal path.
+    pub fn take_finished_recording(&self, id: PlaybackId) -> Option<RecordedSummary> {
+        self.stream(id)?.take_finished_recording()
     }
 
     pub fn set_recording_track(&self, id: PlaybackId, artist: Option<&str>, title: Option<&str>) {
-        if let Some(shared) = self.streams.lock().unwrap_or_else(|e| e.into_inner()).get(&id) {
+        if let Some(shared) = self.stream(id) {
             shared.set_recording_track(artist, title);
         }
     }
 
-    pub fn take_finished_recording(&self, id: PlaybackId) -> Option<RecordedSummary> {
-        let shared = self.streams.lock().unwrap_or_else(|e| e.into_inner()).get(&id).cloned()?;
-        shared.take_finished_recording()
-    }
-
-    /// Drain title events for the coordinator.
-    pub fn take_titles(&self) -> Vec<TitleEvent> {
-        let mut queue = self.titles.lock().unwrap_or_else(|e| e.into_inner());
-        queue.drain(..).collect()
-    }
-}
-
-impl RadioPlayer {
-    /// A cloneable handle for a background worker that must start and stop
-    /// streams without touching the UI.
-    pub fn control(&self) -> PlayerControl {
-        PlayerControl {
-            tx: Arc::clone(&self.tx),
-            streams: Arc::clone(&self.streams),
-            next_id: Arc::clone(&self.next_id),
-            active: Arc::clone(&self.active),
-            revision: Arc::clone(&self.revision),
-            device_error: Arc::clone(&self.device_error),
-            stream_seconds: Arc::clone(&self.stream_seconds),
-            dsp_preset: Arc::clone(&self.dsp_preset),
-            titles: Arc::clone(&self.titles),
+    /// Correct the open split file after a catalog lookup recovered the artist.
+    pub fn retitle_recording(&self, id: PlaybackId, from: &str, artist: &str, title: &str) {
+        if let Some(shared) = self.stream(id) {
+            shared.retitle_recording(from, artist, title);
         }
     }
-}
 
-impl Default for RadioPlayer {
-    fn default() -> Self {
-        Self::new()
+    /// Close the current split file at the expected end of its track.
+    pub fn set_recording_boundary(&self, id: PlaybackId) {
+        if let Some(shared) = self.stream(id) {
+            shared.recording_boundary();
+        }
     }
-}
 
-impl Drop for RadioPlayer {
-    fn drop(&mut self) {
-        self.stop_all();
-        if let Ok(tx) = self.tx.lock() {
-            let _ = tx.send(AudioCommand::Shutdown);
-        }
-        if let Some(controller) = self.controller.lock().unwrap().take() {
-            let _ = controller.join();
-        }
+    /// Files that closed while the recording kept running.
+    pub fn take_completed_recordings(&self, id: PlaybackId) -> Vec<CompletedFile> {
+        self.stream(id)
+            .map(|shared| shared.take_completed_recordings())
+            .unwrap_or_default()
+    }
+
+    /// Path of the split file being written, if the stream is recording.
+    pub fn current_recording_path(&self, id: PlaybackId) -> Option<std::path::PathBuf> {
+        self.stream(id)?.current_recording_path()
     }
 }
 
@@ -1185,10 +1051,8 @@ impl StreamShared {
     }
 
     fn set_gain_db(&self, gain_db: f32) {
-        self.gain_db.store(
-            gain_db.clamp(-12.0, 12.0).to_bits(),
-            Ordering::Relaxed,
-        );
+        self.gain_db
+            .store(gain_db.clamp(-12.0, 12.0).to_bits(), Ordering::Relaxed);
         self.bump();
     }
 
@@ -1222,7 +1086,9 @@ impl StreamShared {
     /// Drop the oldest buffered samples beyond one second. Called when the
     /// preset changes, so a stale envelope is not heard for the whole ring.
     fn flush_ring_if_long(&self, sample_rate: u32, channels: u16) {
-        let keep = (sample_rate as usize).saturating_mul(channels as usize).max(1);
+        let keep = (sample_rate as usize)
+            .saturating_mul(channels as usize)
+            .max(1);
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let excess = state.ring.len().saturating_sub(keep);
         if excess == 0 {
@@ -1245,13 +1111,23 @@ impl StreamShared {
     /// Cancel the worker, the decoder probe and the download task at once.
     fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
-        if let Some(wake) = self.wake.lock().unwrap().as_ref() {
+        if let Some(wake) = self.wake.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             wake.notify_one();
         }
-        if let Some(buffer) = self.buffer.lock().unwrap().as_ref() {
+        if let Some(buffer) = self
+            .buffer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
             cancel_buffer(buffer);
         }
-        if let Some(cancel) = self.fetch_cancel.lock().unwrap().as_ref() {
+        if let Some(cancel) = self
+            .fetch_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
             cancel.store(true, Ordering::SeqCst);
         }
     }
@@ -1262,15 +1138,15 @@ impl StreamShared {
         buffer: Shared,
         fetch_cancel: Arc<AtomicBool>,
     ) {
-        *self.wake.lock().unwrap() = Some(wake);
-        *self.buffer.lock().unwrap() = Some(buffer);
-        *self.fetch_cancel.lock().unwrap() = Some(fetch_cancel);
+        *self.wake.lock().unwrap_or_else(|e| e.into_inner()) = Some(wake);
+        *self.buffer.lock().unwrap_or_else(|e| e.into_inner()) = Some(buffer);
+        *self.fetch_cancel.lock().unwrap_or_else(|e| e.into_inner()) = Some(fetch_cancel);
     }
 
     fn unregister_attempt(&self) {
-        *self.wake.lock().unwrap() = None;
-        *self.buffer.lock().unwrap() = None;
-        *self.fetch_cancel.lock().unwrap() = None;
+        *self.wake.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.buffer.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.fetch_cancel.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// Start a new connection attempt: clears the ring and invalidates the
@@ -1279,8 +1155,10 @@ impl StreamShared {
         let attempt = self.attempt.fetch_add(1, Ordering::SeqCst) + 1;
         // Any samples pushed by a previous attempt that never played must not make
         // the next "played out" wait compare against a permanently stale count.
-        self.samples_pushed
-            .store(self.samples_played.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.samples_pushed.store(
+            self.samples_played.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.ring.clear();
         state.producer_done = false;
@@ -1338,8 +1216,8 @@ impl StreamShared {
             state.ring.push_back(*sample);
         }
         state.last_push = Instant::now();
-        let became_live = state.status != PlaybackStatus::Live
-            && state.ring.len() >= PREBUFFER_SAMPLES;
+        let became_live =
+            state.status != PlaybackStatus::Live && state.ring.len() >= PREBUFFER_SAMPLES;
         if became_live {
             state.status = PlaybackStatus::Live;
             state.error = None;
@@ -1370,12 +1248,17 @@ impl StreamShared {
         let at = self.samples_pushed.load(Ordering::Relaxed);
         state.pending_now_playing = Some((at, title.clone()));
         drop(state);
-        // Split recording follows the same ICY title that the UI shows. The
-        // default format is used here; the app can still override via
-        // `set_recording_track` before the first audio arrives.
-        let format = crate::metadata::default_tag_format(&title);
-        let tag = crate::metadata::split_title(&title, format);
-        self.set_recording_track(tag.artist.as_deref(), tag.title.as_deref());
+        // Split recording follows the same ICY title that the UI shows, parsed
+        // with the station's tag format so every caller agrees on the label.
+        if let Some(recording) = self
+            .recording
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            let tag = recording.split_title(&title);
+            recording.set_track(tag.artist.as_deref(), tag.title.as_deref());
+        }
         self.bump();
     }
 
@@ -1509,10 +1392,7 @@ impl StreamShared {
     }
 
     fn record_audio(&self, audio: &[u8]) {
-        let recording = self
-            .recording
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let recording = self.recording.lock().unwrap_or_else(|e| e.into_inner());
         let mut watch = self.watch.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(recording) = recording.as_ref() {
             recording.write(audio);
@@ -1555,10 +1435,7 @@ impl StreamShared {
         artist: Option<&str>,
         title: Option<&str>,
     ) -> std::io::Result<bool> {
-        let mut recording = self
-            .recording
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut recording = self.recording.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = recording.as_ref() {
             // The recording is already running; hand it the new wishlist so
             // the current track is kept instead of discarded at the boundary.
@@ -1568,8 +1445,7 @@ impl StreamShared {
             }
             return Ok(false);
         }
-        let handle =
-            crate::recording::Recording::start(config, station, chrono::Local::now())?;
+        let handle = crate::recording::Recording::start(config, station, chrono::Local::now())?;
         handle.set_track(artist, title);
         let mut watch = self.watch.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(watch) = watch.as_mut() {
@@ -1579,6 +1455,9 @@ impl StreamShared {
             }
         }
         *recording = Some(handle);
+        drop(watch);
+        drop(recording);
+        self.bump();
         Ok(true)
     }
 
@@ -1677,10 +1556,7 @@ fn status_text(url: &str, status: PlaybackStatus, error: Option<&str>) -> String
         PlaybackStatus::Buffering => format!("Buffering {url}"),
         PlaybackStatus::Live => format!("Playing {url}"),
         PlaybackStatus::Stalled => format!("Audio output stalled; recording continues ({url})"),
-        PlaybackStatus::Error => format!(
-            "Stopped: {}",
-            error.unwrap_or("unknown error")
-        ),
+        PlaybackStatus::Error => format!("Stopped: {}", error.unwrap_or("unknown error")),
         PlaybackStatus::Stopped => "Stopped (stream ended)".to_string(),
     }
 }
@@ -1812,9 +1688,7 @@ fn audio_controller(
 ) {
     // The OutputStream is `!Send`, so it lives here for the process lifetime.
     // Sinks created from its handle are `Send` and are moved to stream workers.
-    let requested = initial_device
-        .as_deref()
-        .filter(|name| !name.is_empty());
+    let requested = initial_device.as_deref().filter(|name| !name.is_empty());
     let (mut output, choice) = choose_output(requested, open_output);
     match choice {
         // A remembered device can disappear (unplugged headset, new login).
@@ -1843,17 +1717,26 @@ fn audio_controller(
                 shared,
             } => {
                 if request.record_only {
+                    let worker_shared = Arc::clone(&shared);
                     let worker = thread::Builder::new()
                         .name(format!("viberadio-record-{id}"))
-                        .spawn(move || record_worker(id, request, shared));
+                        .spawn(move || record_worker(id, request, worker_shared));
                     match worker {
                         Ok(worker) => workers.push(worker),
-                        Err(e) => log::error!("could not spawn record worker: {e}"),
+                        Err(e) => {
+                            log::error!("could not spawn record worker: {e}");
+                            // Otherwise the stream would show Connecting forever.
+                            shared.finish_error(format!("cannot start the recorder: {e}"));
+                        }
                     }
                     workers.retain(|worker| !worker.is_finished());
                     continue;
                 }
-                if let Some(error) = device_error.lock().unwrap_or_else(|p| p.into_inner()).clone() {
+                if let Some(error) = device_error
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone()
+                {
                     shared.finish_error(error);
                     continue;
                 }
@@ -1869,13 +1752,16 @@ fn audio_controller(
                     }
                 };
                 let worker_streams = Arc::clone(&streams);
+                let worker_shared = Arc::clone(&shared);
                 match thread::Builder::new()
                     .name(format!("viberadio-stream-{id}"))
-                    .spawn(move || stream_worker(sink, id, request, shared, worker_streams))
+                    .spawn(move || stream_worker(sink, id, request, worker_shared, worker_streams))
                 {
                     Ok(worker) => workers.push(worker),
                     Err(e) => {
                         log::error!("could not spawn stream worker: {e}");
+                        // Otherwise the stream would show Connecting forever.
+                        shared.finish_error(format!("cannot start playback: {e}"));
                     }
                 }
                 workers.retain(|worker| !worker.is_finished());
@@ -1909,7 +1795,7 @@ fn audio_controller(
 
     // Stop any worker that did not get a Stop command (e.g. the engine was
     // dropped without stop_all). Cancelling makes the workers return promptly.
-    for shared in streams.lock().unwrap().values() {
+    for shared in streams.lock().unwrap_or_else(|e| e.into_inner()).values() {
         shared.cancel();
     }
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -2119,7 +2005,9 @@ fn record_worker(_id: PlaybackId, request: PlayRequest, shared: Arc<StreamShared
 }
 
 fn backoff(policy: &ReconnectPolicy, attempt: u32) -> Duration {
-    let factor = 1u32.checked_shl(attempt.saturating_sub(1).min(20)).unwrap_or(u32::MAX);
+    let factor = 1u32
+        .checked_shl(attempt.saturating_sub(1).min(20))
+        .unwrap_or(u32::MAX);
     policy
         .initial_delay
         .saturating_mul(factor)
@@ -2209,8 +2097,8 @@ fn run_attempt(
             if shared.is_cancelled() {
                 return AttemptEnd::Cancelled;
             }
-            let error = buffer_error_text(&buffer)
-                .unwrap_or_else(|| format!("unsupported stream: {e}"));
+            let error =
+                buffer_error_text(&buffer).unwrap_or_else(|| format!("unsupported stream: {e}"));
             return AttemptEnd::Failed { error, samples: 0 };
         }
     };
@@ -2221,12 +2109,7 @@ fn run_attempt(
     let channels = decoder.channels();
     let sample_rate = decoder.sample_rate();
     shared.set_ring_limit(sample_rate, channels);
-    let mut dsp = Dsp::new(
-        shared.dsp_preset(),
-        shared.gain_db(),
-        sample_rate,
-        channels,
-    );
+    let mut dsp = Dsp::new(shared.dsp_preset(), shared.gain_db(), sample_rate, channels);
     let source = StreamSource::new(Arc::clone(shared), channels, sample_rate, attempt_id);
     sink.append(source);
     sink.play();
@@ -2798,9 +2681,7 @@ impl BodyReader {
     ) -> bool {
         if let Some(content_type) = self.content_type.take() {
             let (lock, _) = &**shared;
-            lock.lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .content_type = Some(content_type);
+            lock.lock().unwrap_or_else(|e| e.into_inner()).content_type = Some(content_type);
         }
         self.downloaded += bytes.len();
         push_demuxed(owner, attempt, shared, &mut self.demux, bytes, cancel)
@@ -2877,7 +2758,10 @@ async fn fetch_http_once(
         .to_string();
     let port = parsed.port_or_known_default().unwrap_or(80);
     // `host_str()` keeps IPv6 brackets, which `TcpStream::connect` rejects.
-    let connect_host = host.trim_start_matches('[').trim_end_matches(']').to_string();
+    let connect_host = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string();
     // Virtual hosts behind a non-default port reject a bare-host `Host:` header.
     let host_header = if port == 80 {
         host.clone()
@@ -2890,10 +2774,7 @@ async fn fetch_http_once(
         format!(
             "{}{}",
             parsed.path(),
-            parsed
-                .query()
-                .map(|q| format!("?{q}"))
-                .unwrap_or_default()
+            parsed.query().map(|q| format!("?{q}")).unwrap_or_default()
         )
     };
 
@@ -3032,9 +2913,7 @@ async fn fetch_http_once(
         // first byte arrives (the AAC shortcut).
         if let Some(value) = &content_type {
             let (lock, _) = &**shared;
-            lock.lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .content_type = Some(value.clone());
+            lock.lock().unwrap_or_else(|e| e.into_inner()).content_type = Some(value.clone());
         }
     }
     let mut reader = BodyReader::new(hint, metaint, content_type);
@@ -3091,10 +2970,20 @@ async fn fetch_reqwest(
         .connect_timeout(CONNECT_TIMEOUT)
         .build()
         .map_err(|e| e.to_string())?;
+    // `connect_timeout` covers only the TCP/TLS handshake. A server that
+    // accepts the connection and never answers must not hold the stream in
+    // Connecting forever, matching the plain-HTTP path's header timeout.
     let response = tokio::select! {
         _ = wake.notified() => return Ok(FetchOutcome::Cancelled),
-        result = client.get(url).header("Icy-MetaData", "1").send() => {
-            result.map_err(|e| format!("request failed: {e}"))?
+        result = tokio::time::timeout(
+            READ_STALL_TIMEOUT,
+            client.get(url).header("Icy-MetaData", "1").send(),
+        ) => match result {
+            Err(_) => return Err(format!(
+                "no response from the server within {}s",
+                READ_STALL_TIMEOUT.as_secs()
+            )),
+            Ok(result) => result.map_err(|e| format!("request failed: {e}"))?,
         }
     };
     let response = response
@@ -3112,9 +3001,11 @@ async fn fetch_reqwest(
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.trim().parse::<usize>().ok())
         .unwrap_or(0);
-    if let Some(bitrate) = response.headers().iter().find_map(|(name, value)| {
-        crate::bitrate::from_header(name.as_str(), value.to_str().ok()?)
-    }) {
+    if let Some(bitrate) = response
+        .headers()
+        .iter()
+        .find_map(|(name, value)| crate::bitrate::from_header(name.as_str(), value.to_str().ok()?))
+    {
         owner.set_reported_bitrate(bitrate);
     }
     let hint = playlist::hint(url, content_type.as_deref());
@@ -3123,9 +3014,7 @@ async fn fetch_reqwest(
         // first byte arrives (the AAC shortcut).
         if let Some(value) = &content_type {
             let (lock, _) = &**shared;
-            lock.lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .content_type = Some(value.clone());
+            lock.lock().unwrap_or_else(|e| e.into_inner()).content_type = Some(value.clone());
         }
     }
     let mut reader = BodyReader::new(hint, metaint, content_type);
@@ -3192,8 +3081,8 @@ async fn fetch_stream(
                         log::info!("following an HLS playlist");
                         return fetch_hls(owner, attempt, &url, body, shared, cancel, wake).await;
                     }
-                    url = playlist::next_stream(&body, &url)
-                        .map_err(|e| format!("playlist: {e}"))?;
+                    url =
+                        playlist::next_stream(&body, &url).map_err(|e| format!("playlist: {e}"))?;
                     log::info!("resolved a playlist to its first stream");
                 }
             }
@@ -3221,8 +3110,7 @@ async fn fetch_stream(
                     log::info!("following an HLS playlist");
                     return fetch_hls(owner, attempt, &url, body, shared, cancel, wake).await;
                 }
-                url = playlist::next_stream(&body, &url)
-                    .map_err(|e| format!("playlist: {e}"))?;
+                url = playlist::next_stream(&body, &url).map_err(|e| format!("playlist: {e}"))?;
                 log::info!("resolved a playlist to its first stream");
             }
         }
@@ -3242,6 +3130,7 @@ async fn fetch_hls(
     wake: &tokio::sync::Notify,
 ) -> Result<FetchOutcome, String> {
     let client = Client::builder()
+        .user_agent(USER_AGENT)
         .timeout(READ_STALL_TIMEOUT)
         .build()
         .map_err(|e| format!("cannot start HLS client: {e}"))?;
@@ -3311,8 +3200,7 @@ async fn fetch_hls(
             } else {
                 &bytes
             };
-            if !audio.is_empty()
-                && !push_demuxed(owner, attempt, shared, &mut demux, audio, cancel)
+            if !audio.is_empty() && !push_demuxed(owner, attempt, shared, &mut demux, audio, cancel)
             {
                 return Ok(FetchOutcome::Cancelled);
             }
@@ -3362,14 +3250,33 @@ async fn hls_get(
     if !response.status().is_success() {
         return Err(format!("HLS request returned {}", response.status()));
     }
-    let body = tokio::select! {
-        _ = wake.notified() => return Ok(None),
-        result = response.bytes() => result.map_err(|e| format!("HLS body failed: {e}"))?,
-    };
-    if body.len() > limit {
+    // Enforce the limit while reading, so a hostile or broken server cannot
+    // fill memory before the size is checked.
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
         return Err(format!("HLS response exceeded {limit} bytes"));
     }
-    Ok(Some(body.to_vec()))
+    let mut body = Vec::new();
+    let mut stream = response.bytes_stream();
+    loop {
+        let next = tokio::select! {
+            _ = wake.notified() => return Ok(None),
+            next = stream.next() => next,
+        };
+        match next {
+            None => break,
+            Some(Err(e)) => return Err(format!("HLS body failed: {e}")),
+            Some(Ok(chunk)) => {
+                if body.len() + chunk.len() > limit {
+                    return Err(format!("HLS response exceeded {limit} bytes"));
+                }
+                body.extend_from_slice(&chunk);
+            }
+        }
+    }
+    Ok(Some(body))
 }
 
 /// Sleep, returning false when the download was cancelled.
@@ -3442,6 +3349,20 @@ fn download_into(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn output_failures_are_told_apart_from_station_failures() {
+        assert!(is_output_error(
+            "cannot open the default output device: NoDevice"
+        ));
+        assert!(is_output_error("no audio output device"));
+        assert!(is_output_error(
+            "output device \"USB DAC\" is no longer available"
+        ));
+        assert!(!is_output_error("HTTP 404 Not Found"));
+        assert!(!is_output_error("connection refused"));
+    }
+
     use super::*;
     use std::io::{Read, Seek, SeekFrom, Write};
     use std::sync::atomic::AtomicBool;
@@ -3719,10 +3640,8 @@ mod tests {
 
     #[test]
     fn promoting_a_watch_writes_from_the_title_mark() {
-        let dir = std::env::temp_dir().join(format!(
-            "viberadio-watch-promote-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("viberadio-watch-promote-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let request = PlayRequest {
             watch: true,
@@ -3744,12 +3663,7 @@ mod tests {
         config.mode = crate::recording::RecordingMode::SplitPerTrack;
         config.extension = "bin".to_string();
         assert!(shared
-            .promote_watch(
-                config,
-                "Test FM".to_string(),
-                Some("Artist"),
-                Some("Song")
-            )
+            .promote_watch(config, "Test FM".to_string(), Some("Artist"), Some("Song"))
             .unwrap());
 
         shared.record_audio(b"CCC");
@@ -3774,7 +3688,7 @@ mod tests {
             let (lock, cvar) = &*shared;
             let mut st = lock.lock().unwrap();
             st.data
-                .extend(std::iter::repeat(7u8).take(MAX_BUFFER_BYTES / 2));
+                .extend(std::iter::repeat_n(7u8, MAX_BUFFER_BYTES / 2));
             st.eof = true;
             cvar.notify_all();
         }
@@ -3866,7 +3780,10 @@ mod tests {
         while !handle.is_finished() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(10));
         }
-        assert!(handle.is_finished(), "the download did not stop while stalled");
+        assert!(
+            handle.is_finished(),
+            "the download did not stop while stalled"
+        );
         handle.join().unwrap();
 
         let (lock, _) = &*buffer;
@@ -4054,7 +3971,11 @@ mod tests {
 
     /// Serve raw bytes with ICY metadata; used by the transport-only test so it
     /// does not depend on an audio device.
-    fn serve_icy_bytes(metaint: usize, title: &'static str, audio: &'static [u8]) -> std::net::SocketAddr {
+    fn serve_icy_bytes(
+        metaint: usize,
+        title: &'static str,
+        audio: &'static [u8],
+    ) -> std::net::SocketAddr {
         use std::net::TcpListener;
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -4203,7 +4124,8 @@ mod tests {
 
     fn stream_is_active(player: &RadioPlayer, id: PlaybackId) -> bool {
         player
-            .snapshot().streams
+            .snapshot()
+            .streams
             .into_iter()
             .find(|stream| stream.id == id)
             .map(|stream| stream.status.is_active())
@@ -4234,7 +4156,10 @@ mod tests {
             status.starts_with("Playing")
         });
         if !started {
-            panic!("playback did not start; last status: {}", active_status(&player));
+            panic!(
+                "playback did not start; last status: {}",
+                active_status(&player)
+            );
         }
         let leveled = wait_until(Duration::from_secs(10), || {
             player
@@ -4245,7 +4170,9 @@ mod tests {
         });
         assert!(leveled, "the decoder did not report an RMS window");
 
-        let stopped = wait_until(Duration::from_secs(15), || active_status(&player).contains("Stopped"));
+        let stopped = wait_until(Duration::from_secs(15), || {
+            active_status(&player).contains("Stopped")
+        });
         if !stopped {
             panic!(
                 "sink never drained; audio was probably not decoded: {}",
@@ -4340,9 +4267,11 @@ mod tests {
         let wav: &'static [u8] = Box::leak(make_wav(1).into_boxed_slice());
         let audio = serve_file(wav, "audio/wav");
         let body: &'static [u8] = Box::leak(
-            format!("[playlist]\nNumberOfEntries=1\nFile1=http://{audio}/stream.wav\nTitle1=Test\n")
-                .into_bytes()
-                .into_boxed_slice(),
+            format!(
+                "[playlist]\nNumberOfEntries=1\nFile1=http://{audio}/stream.wav\nTitle1=Test\n"
+            )
+            .into_bytes()
+            .into_boxed_slice(),
         );
         let list = serve_file(body, "audio/x-scpls");
 
@@ -4408,7 +4337,8 @@ mod tests {
     fn hls_live_playlist_without_endlist_keeps_reloading() {
         // A live playlist has no ENDLIST; the fetch must follow it rather than
         // reject it. A cancelled fetch stops promptly.
-        let body: &'static [u8] = b"#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nseg1.aac\n";
+        let body: &'static [u8] =
+            b"#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nseg1.aac\n";
         let list = serve_file(body, "application/vnd.apple.mpegurl");
 
         let buffer = new_shared();
@@ -4639,7 +4569,9 @@ mod tests {
         let mut reader = BodyReader::new(None, 0, None);
 
         assert!(reader.feed(&owner, 1, &buffer, b"#EX", &cancel).unwrap());
-        assert!(reader.feed(&owner, 1, &buffer, b"RIFFdata", &cancel).unwrap());
+        assert!(reader
+            .feed(&owner, 1, &buffer, b"RIFFdata", &cancel)
+            .unwrap());
         assert_eq!(reader.mode, BodyMode::Audio);
         assert_eq!(buffer_data(&buffer).0, b"#EXRIFFdata");
     }
@@ -4722,7 +4654,9 @@ mod tests {
         });
         let mut reader = BodyReader::new(hint, 0, None);
 
-        assert!(reader.feed(&owner, 1, &buffer, b"RIFFdata", &cancel).unwrap());
+        assert!(reader
+            .feed(&owner, 1, &buffer, b"RIFFdata", &cancel)
+            .unwrap());
         assert_eq!(reader.mode, BodyMode::Audio);
         assert_eq!(buffer_data(&buffer).0, b"RIFFdata");
     }
@@ -4818,7 +4752,9 @@ mod tests {
         config.mode = crate::recording::RecordingMode::SplitPerTrack;
         config.template = "{artist} - {title}".to_string();
         config.extension = "bin".to_string();
-        owner.start_recording(config, "Tracks FM".to_string()).unwrap();
+        owner
+            .start_recording(config, "Tracks FM".to_string())
+            .unwrap();
         let cancel = Arc::new(AtomicBool::new(false));
         let wake = Arc::new(tokio::sync::Notify::new());
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -4939,7 +4875,9 @@ mod tests {
         config.mode = crate::recording::RecordingMode::Continuous;
         config.template = "continuous".to_string();
         config.extension = "bin".to_string();
-        owner.start_recording(config, "Tracks FM".to_string()).unwrap();
+        owner
+            .start_recording(config, "Tracks FM".to_string())
+            .unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -4984,9 +4922,7 @@ mod tests {
         config.mode = crate::recording::RecordingMode::Continuous;
         config.template = "tee".to_string();
         config.extension = "bin".to_string();
-        owner
-            .start_recording(config, "Tee FM".to_string())
-            .unwrap();
+        owner.start_recording(config, "Tee FM".to_string()).unwrap();
         assert!(owner.snapshot().recording);
         let buffer = new_shared();
         let mut demux = IcyDemuxer::new(0);
@@ -5101,12 +5037,7 @@ mod tests {
         thread::sleep(Duration::from_millis(50));
         assert!(!writer.is_finished(), "the ring limit was not enforced");
 
-        owner
-            .state
-            .lock()
-            .unwrap()
-            .ring
-            .pop_front();
+        owner.state.lock().unwrap().ring.pop_front();
         owner.cond.notify_all();
         writer.join().unwrap();
     }
@@ -5203,7 +5134,10 @@ mod tests {
         assert!(matches!(outcome, HttpOutcome::Finished(_)));
         let (lock, _) = &*buffer;
         let state = lock.lock().unwrap();
-        assert_eq!(state.data, AUDIO, "metadata bytes leaked into the decoder input");
+        assert_eq!(
+            state.data, AUDIO,
+            "metadata bytes leaked into the decoder input"
+        );
         drop(state);
         assert_eq!(
             owner.snapshot().now_playing.as_deref(),
@@ -5311,13 +5245,15 @@ mod tests {
         );
 
         let before: Vec<u64> = player
-            .snapshot().streams
+            .snapshot()
+            .streams
             .iter()
             .map(|stream| stream.samples_played)
             .collect();
         std::thread::sleep(Duration::from_millis(1_000));
         let after: Vec<u64> = player
-            .snapshot().streams
+            .snapshot()
+            .streams
             .iter()
             .map(|stream| stream.samples_played)
             .collect();
@@ -5345,9 +5281,8 @@ mod tests {
         let stalled = serve_stalled_wav();
 
         let player = RadioPlayer::new();
-        let healthy_id = player.play_stream(PlayRequest::new(format!(
-            "http://{healthy}/healthy.wav"
-        )));
+        let healthy_id =
+            player.play_stream(PlayRequest::new(format!("http://{healthy}/healthy.wav")));
         let stalled_id =
             player.play_stream(PlayRequest::new(format!("http://{stalled}/stalled.wav")));
 
@@ -5366,7 +5301,8 @@ mod tests {
         assert!(
             wait_until(Duration::from_secs(10), || {
                 let now = player
-                    .snapshot().streams
+                    .snapshot()
+                    .streams
                     .into_iter()
                     .find(|stream| stream.id == stalled_id)
                     .unwrap()
@@ -5383,7 +5319,8 @@ mod tests {
             stalled_before
         );
         let healthy_before = player
-            .snapshot().streams
+            .snapshot()
+            .streams
             .into_iter()
             .find(|stream| stream.id == healthy_id)
             .unwrap()
@@ -5394,7 +5331,8 @@ mod tests {
         assert!(
             wait_until(Duration::from_secs(5), || {
                 player
-                    .snapshot().streams
+                    .snapshot()
+                    .streams
                     .into_iter()
                     .find(|stream| stream.id == stalled_id)
                     .map(|stream| stream.status == PlaybackStatus::Buffering)
@@ -5447,7 +5385,8 @@ mod tests {
         );
         // The download task must really go away, not merely disappear from the UI.
         assert!(
-            wait_until(Duration::from_secs(3), || client_closed.load(Ordering::SeqCst)),
+            wait_until(Duration::from_secs(3), || client_closed
+                .load(Ordering::SeqCst)),
             "the server never saw the client close the connection"
         );
         let dropped = Instant::now();
@@ -5488,7 +5427,8 @@ mod tests {
 
         // Audio must actually resume on the new connection, not merely reconnect.
         let after_second = player
-            .snapshot().streams
+            .snapshot()
+            .streams
             .into_iter()
             .find(|stream| stream.id == id)
             .map(|stream| stream.samples_played)
@@ -5496,7 +5436,8 @@ mod tests {
         assert!(
             wait_until(Duration::from_secs(8), || {
                 player
-                    .snapshot().streams
+                    .snapshot()
+                    .streams
                     .into_iter()
                     .find(|stream| stream.id == id)
                     .map(|stream| stream.samples_played > after_second + 1_000)
@@ -5580,27 +5521,15 @@ mod tests {
                 .unwrap();
             let cancel = AtomicBool::new(false);
             let wake = tokio::sync::Notify::new();
-            let master = hls_get(
-                &client,
-                MASTER,
-                hls::MAX_PLAYLIST_BYTES,
-                &cancel,
-                &wake,
-            )
-            .await
-            .unwrap()
-            .unwrap();
+            let master = hls_get(&client, MASTER, hls::MAX_PLAYLIST_BYTES, &cancel, &wake)
+                .await
+                .unwrap()
+                .unwrap();
             let variant = hls::master_variant(&master, MASTER).unwrap().unwrap();
-            let media = hls_get(
-                &client,
-                &variant,
-                hls::MAX_PLAYLIST_BYTES,
-                &cancel,
-                &wake,
-            )
-            .await
-            .unwrap()
-            .unwrap();
+            let media = hls_get(&client, &variant, hls::MAX_PLAYLIST_BYTES, &cancel, &wake)
+                .await
+                .unwrap()
+                .unwrap();
             let playlist = hls::media_playlist(&media, &variant).unwrap();
             let segment = hls_get(
                 &client,

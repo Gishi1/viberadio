@@ -14,8 +14,8 @@ use chrono::{Local, Utc, Weekday};
 use eframe::egui;
 use uuid::Uuid;
 
-use crate::database::DbManager;
 use crate::coordinator::{CoordStation, Coordinator, CoordinatorEvent, CoordinatorState};
+use crate::database::DbManager;
 use crate::dsp::DspPreset;
 use crate::duration::TrackInfo;
 use crate::i18n::{self, t, tf};
@@ -50,9 +50,7 @@ enum HelpBlock {
 /// line breaks.
 /// A station field is shown only when it has a real value.
 fn info_value(value: Option<&str>) -> Option<&str> {
-    value
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
+    value.map(str::trim).filter(|value| !value.is_empty())
 }
 
 fn parse_help(text: &str) -> Vec<HelpBlock> {
@@ -132,6 +130,25 @@ struct DecodedArtwork {
 /// fallback rather than the station's own artist-title split.
 type CatalogCandidate = (String, String, String, bool);
 
+/// Result channel of an iTunes catalog lookup worker.
+type LookupReceiver = std::sync::mpsc::Receiver<Result<crate::duration::LookupResult, String>>;
+/// Result channel of a live AcoustID identification worker.
+type MatchReceiver =
+    std::sync::mpsc::Receiver<Result<Option<crate::fingerprint::AcoustIdMatch>, String>>;
+/// A track-length lookup in flight for one recording's current title.
+struct DurationPoll {
+    id: PlaybackId,
+    raw_title: String,
+    anchor: chrono::DateTime<chrono::Utc>,
+    rx: LookupReceiver,
+    key: String,
+    fallback: bool,
+    candidates: Vec<CatalogCandidate>,
+}
+
+/// Result channel of the artwork fetch worker.
+type ArtworkReceiver = std::sync::mpsc::Receiver<Result<Option<DecodedArtwork>, String>>;
+
 pub struct VibeRadioApp {
     stations: Vec<Station>,
     selected_station: Option<Uuid>,
@@ -153,6 +170,15 @@ pub struct VibeRadioApp {
     history: Vec<StationHistory>,
     ui: UiState,
     applied_theme: Option<ThemeMode>,
+    /// Theme and sort order last written to the database, so a change is
+    /// saved once rather than every frame.
+    saved_view_prefs: Option<(ThemeMode, SortKey, bool)>,
+    /// Window size to restore on the first frame, and whether it was
+    /// maximised.
+    restore_window: Option<(egui::Vec2, bool)>,
+    /// The latest normal (not maximised or fullscreen) inner size, and the
+    /// maximised flag, saved on exit.
+    window_geometry: Option<(egui::Vec2, bool)>,
     last_engine_revision: u64,
     last_active_id: Option<PlaybackId>,
     /// Bumped whenever the station list changes, so the filtered view cache is
@@ -222,6 +248,8 @@ pub struct VibeRadioApp {
         Option<std::sync::mpsc::Receiver<Result<crate::verified::VerifiedReport, String>>>,
     /// Run another organizer pass after the current one.
     verified_pending: bool,
+    /// A continuous-recording split in flight; yields the status message.
+    split_job: Option<std::sync::mpsc::Receiver<String>>,
     wish_artist: String,
     wish_song: String,
     wish_action: String,
@@ -282,15 +310,7 @@ pub struct VibeRadioApp {
     /// Catalog entries from iTunes, keyed by `duration::cache_key`.
     duration_cache: HashMap<String, crate::duration::LookupResult>,
     /// A duration lookup in flight.
-    duration_poll: Option<(
-        PlaybackId,
-        String,
-        chrono::DateTime<chrono::Utc>,
-        std::sync::mpsc::Receiver<Result<crate::duration::LookupResult, String>>,
-        String,
-        bool,
-        Vec<CatalogCandidate>,
-    )>,
+    duration_poll: Option<DurationPoll>,
     /// A failed duration lookup to retry, and how many times it has failed.
     duration_retry: HashMap<PlaybackId, (String, Instant)>,
     duration_failures: HashMap<PlaybackId, u8>,
@@ -309,7 +329,7 @@ pub struct VibeRadioApp {
         PlaybackId,
         String,
         chrono::DateTime<chrono::Utc>,
-        std::sync::mpsc::Receiver<Result<Option<crate::fingerprint::AcoustIdMatch>, String>>,
+        MatchReceiver,
         String,
     )>,
     /// Live files whose identification failed, retried after a delay.
@@ -321,18 +341,11 @@ pub struct VibeRadioApp {
     /// Cover textures for the stream bar, keyed by the raw ICY title.
     artwork: HashMap<String, ArtworkState>,
     /// Artwork fetch in flight.
-    artwork_poll:
-        Option<(String, std::sync::mpsc::Receiver<Result<Option<DecodedArtwork>, String>>)>,
+    artwork_poll: Option<(String, ArtworkReceiver)>,
     /// Artwork URLs waiting for the single fetch worker.
     artwork_pending: Vec<(String, String)>,
     /// A catalog lookup for the stream bar, independent of recording.
-    metadata_poll: Option<(
-        String,
-        String,
-        std::sync::mpsc::Receiver<Result<crate::duration::LookupResult, String>>,
-        bool,
-        Vec<CatalogCandidate>,
-    )>,
+    metadata_poll: Option<(String, String, LookupReceiver, bool, Vec<CatalogCandidate>)>,
     /// Titles waiting for the single metadata worker.
     metadata_pending: VecDeque<String>,
     /// A failed metadata lookup to retry, and how many times it has failed.
@@ -379,8 +392,15 @@ pub struct VibeRadioApp {
     pending_finish: Vec<FinishAction>,
     sleep_minutes: u32,
     sleep_at: Option<Instant>,
+    /// Volume to restore when the user unmutes; `Some` while muted.
+    muted_volume: Option<f32>,
     /// Ask the OS to power off when the sleep timer ends.
     sleep_shutdown: bool,
+    /// Closing the window hides it to the tray instead of quitting.
+    close_to_tray: bool,
+    /// Set by an explicit Quit (tray, MPRIS) so close-to-tray lets it through.
+    quitting: bool,
+    tray_hint_shown: bool,
     add_station: AddStationDialog,
     /// One row per playback attempt, keyed by the engine handle.
     attempts: HashMap<PlaybackId, Attempt>,
@@ -404,7 +424,9 @@ struct ViewKey {
 /// Lowercased station fields, rebuilt only when the library changes. Sorting
 /// and searching used to lowercase every field on every comparison.
 struct StationKeys {
-    lower_name: String,
+    /// Lowercased name without leading punctuation, for sorting.
+    sort_name: String,
+    /// Lowercased cleaned genre; empty when the station has none.
     lower_genre: String,
     lower_country: String,
     /// Every searchable field, lowercased and newline-separated.
@@ -430,9 +452,16 @@ impl StationKeys {
             haystack.push('\n');
         }
         Self {
-            lower_name: station.name.to_lowercase(),
-            lower_genre: station.genre.as_deref().unwrap_or("").to_lowercase(),
-            lower_country: station.country.as_deref().unwrap_or("").to_lowercase(),
+            sort_name: crate::models::sort_name(&station.name),
+            lower_genre: crate::models::clean_genre(station.genre.as_deref())
+                .unwrap_or("")
+                .to_lowercase(),
+            lower_country: station
+                .country
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .to_lowercase(),
             haystack,
         }
     }
@@ -754,7 +783,11 @@ impl VibeRadioApp {
             .unwrap_or(0);
         let recording_min_fingerprint_seconds = db
             .as_ref()
-            .and_then(|db| db.get_setting("recording_min_fingerprint_seconds").ok().flatten())
+            .and_then(|db| {
+                db.get_setting("recording_min_fingerprint_seconds")
+                    .ok()
+                    .flatten()
+            })
             .and_then(|value| value.parse::<u32>().ok())
             .unwrap_or(30);
         let watch_buffer_mb = db
@@ -768,6 +801,10 @@ impl VibeRadioApp {
             .and_then(|db| db.get_setting("sleep_shutdown").ok().flatten())
             .map(|value| value == "1")
             .unwrap_or(false);
+        let close_to_tray = db
+            .as_ref()
+            .and_then(|db| db.get_setting("close_to_tray").ok().flatten())
+            .is_some_and(|value| value == "1");
         let acoustid_api_key = db
             .as_ref()
             .and_then(|db| db.get_setting("acoustid_api_key").ok().flatten())
@@ -817,6 +854,14 @@ impl VibeRadioApp {
             .and_then(|value| i18n::Lang::parse(&value))
             .unwrap_or(i18n::Lang::English);
         i18n::set_language(language);
+        let saved_setting = |key: &str| {
+            db.as_ref()
+                .and_then(|db| db.get_setting(key).ok().flatten())
+        };
+        let saved_theme = saved_setting("ui_theme").and_then(|v| ThemeMode::parse(&v));
+        let saved_sort = saved_setting("ui_sort").and_then(|v| SortKey::parse(&v));
+        let saved_ascending = saved_setting("ui_sort_ascending").map(|v| v != "0");
+        let restore_window = saved_setting("window_size").and_then(|v| parse_window_size(&v));
         let stream_buffer_secs = db
             .as_ref()
             .and_then(|db| db.get_setting("stream_buffer_secs").ok().flatten())
@@ -865,17 +910,24 @@ impl VibeRadioApp {
             player,
             history,
             ui: {
-                let mut ui = UiState::default();
-                // Media-centre autostart: launch straight into the display view.
-                ui.display_mode = std::env::var_os("VIBERADIO_DISPLAY").is_some();
-                // Kiosk and screenshot runs can pin the initial theme.
-                ui.theme = match std::env::var("VIBERADIO_THEME").as_deref() {
-                    Ok("light") => ThemeMode::Light,
-                    Ok("dark") => ThemeMode::Dark,
-                    _ => ui.theme,
-                };
-                ui
+                let defaults = UiState::default();
+                UiState {
+                    // Media-centre autostart: launch straight into the display view.
+                    display_mode: std::env::var_os("VIBERADIO_DISPLAY").is_some(),
+                    // Kiosk and screenshot runs can pin the initial theme.
+                    theme: match std::env::var("VIBERADIO_THEME").as_deref() {
+                        Ok("light") => ThemeMode::Light,
+                        Ok("dark") => ThemeMode::Dark,
+                        _ => saved_theme.unwrap_or(defaults.theme),
+                    },
+                    sort: saved_sort.unwrap_or(defaults.sort),
+                    sort_ascending: saved_ascending.unwrap_or(defaults.sort_ascending),
+                    ..defaults
+                }
             },
+            saved_view_prefs: None,
+            restore_window,
+            window_geometry: None,
             applied_theme: None,
             last_engine_revision: 0,
             last_active_id: None,
@@ -918,6 +970,7 @@ impl VibeRadioApp {
             fingerprint_retry: HashMap::new(),
             verified_organize: None,
             verified_pending: false,
+            split_job: None,
             wish_artist: String::new(),
             wish_song: String::new(),
             wish_action: "record".to_string(),
@@ -992,7 +1045,11 @@ impl VibeRadioApp {
             pending_finish: Vec::new(),
             sleep_minutes: 0,
             sleep_at: None,
+            muted_volume: None,
             sleep_shutdown,
+            close_to_tray,
+            quitting: false,
+            tray_hint_shown: false,
             add_station: AddStationDialog::default(),
             attempts: HashMap::new(),
             now_playing_at: HashMap::new(),
@@ -1358,7 +1415,9 @@ impl VibeRadioApp {
             if self.attempts.contains_key(&id) {
                 // The attempt is removed below, so one failed stream counts
                 // once instead of on every frame it stays in Error.
-                if status == "error" {
+                // A missing or busy audio device is not the station's
+                // fault, so it does not count towards "broken".
+                if status == "error" && !crate::player::is_output_error(&message) {
                     if let Some(station_id) = station_id {
                         self.record_station_failure(station_id);
                     }
@@ -1394,8 +1453,7 @@ impl VibeRadioApp {
     /// only source for directories such as radio.net that do not send one.
     fn adopt_reported_bitrates(&mut self, engine: &EngineSnapshot) {
         for stream in &engine.streams {
-            let (Some(station_id), Some(bitrate)) =
-                (stream.station_id, stream.reported_bitrate)
+            let (Some(station_id), Some(bitrate)) = (stream.station_id, stream.reported_bitrate)
             else {
                 continue;
             };
@@ -1524,8 +1582,7 @@ impl VibeRadioApp {
             Err(e) => {
                 log::warn!("could not start the bitrate probe: {e}");
                 self.bitrate_probe_cancel = None;
-                self.last_message =
-                    Some(tf("msg.bitrate_probe_failed", &[&e.to_string()]));
+                self.last_message = Some(tf("msg.bitrate_probe_failed", &[&e.to_string()]));
             }
         }
     }
@@ -1550,10 +1607,8 @@ impl VibeRadioApp {
                 Ok(crate::bitrate::ProbeEvent::Result { id, bitrate }) => {
                     self.bitrate_probe_done += 1;
                     if let Some(bitrate) = bitrate {
-                        if let Some(station) = self
-                            .stations
-                            .iter_mut()
-                            .find(|station| station.id == id)
+                        if let Some(station) =
+                            self.stations.iter_mut().find(|station| station.id == id)
                         {
                             station.bitrate = Some(bitrate);
                         }
@@ -1586,8 +1641,7 @@ impl VibeRadioApp {
             ));
         } else {
             self.bitrate_probe = Some(rx);
-            self.ui.probe_progress =
-                Some((self.bitrate_probe_done, self.bitrate_probe_total));
+            self.ui.probe_progress = Some((self.bitrate_probe_done, self.bitrate_probe_total));
         }
     }
 
@@ -1605,11 +1659,7 @@ impl VibeRadioApp {
 
     /// Toggle the background watch stream for a station.
     fn toggle_watched(&mut self, id: Uuid) {
-        let Some(station) = self
-            .stations
-            .iter_mut()
-            .find(|station| station.id == id)
-        else {
+        let Some(station) = self.stations.iter_mut().find(|station| station.id == id) else {
             return;
         };
         station.watched = !station.watched;
@@ -1652,10 +1702,24 @@ impl VibeRadioApp {
                     .filter(|title| !title.is_empty())
                     .map(str::to_string);
                 if attempt.last_title == next {
-                    None
-                } else {
-                    Some((stream.id, next))
+                    return None;
                 }
+                // A station ident between two halves of a song is not a track
+                // change; the recorder ignores it too.
+                if let Some(raw) = next.as_deref() {
+                    let station = stream.station_id.and_then(|station_id| {
+                        self.stations
+                            .iter()
+                            .find(|station| station.id == station_id)
+                    });
+                    if station.is_some_and(|station| {
+                        attempt.last_title.is_some()
+                            && crate::metadata::raw_is_station_ident(raw, &station.name)
+                    }) {
+                        return None;
+                    }
+                }
+                Some((stream.id, next))
             })
             .collect();
 
@@ -1695,7 +1759,12 @@ impl VibeRadioApp {
             } else {
                 self.now_playing_at.remove(&id);
             }
-            if let Some(title) = title.as_deref() {
+            // Ignored titles (jingles, ads) are shown as the station name, so
+            // a catalog lookup for them would only cost a request.
+            if let Some(title) = title
+                .as_deref()
+                .filter(|title| !crate::metadata::title_is_ignored(&self.ignore_list, title))
+            {
                 self.ensure_track_metadata(title);
             }
 
@@ -1813,8 +1882,15 @@ impl VibeRadioApp {
     /// sending titles, where an ad or a talking segment would otherwise keep
     /// growing the song file.
     fn refresh_duration_schedules(&mut self) {
-        if let Some((id, raw_title, anchor, rx, key, fallback, candidates)) =
-            self.duration_poll.take()
+        if let Some(DurationPoll {
+            id,
+            raw_title,
+            anchor,
+            rx,
+            key,
+            fallback,
+            candidates,
+        }) = self.duration_poll.take()
         {
             let result = match rx.try_recv() {
                 Ok(result) => Some(result),
@@ -1825,8 +1901,15 @@ impl VibeRadioApp {
             };
             match result {
                 None => {
-                    self.duration_poll =
-                        Some((id, raw_title, anchor, rx, key, fallback, candidates))
+                    self.duration_poll = Some(DurationPoll {
+                        id,
+                        raw_title,
+                        anchor,
+                        rx,
+                        key,
+                        fallback,
+                        candidates,
+                    })
                 }
                 Some(Ok(result)) => {
                     self.duration_cache.insert(key, result.clone());
@@ -1840,12 +1923,7 @@ impl VibeRadioApp {
                         }
                     }
                     if let Some(info) = result.strict {
-                        self.arm_split_if_current(
-                            id,
-                            &raw_title,
-                            anchor,
-                            info.duration_seconds,
-                        );
+                        self.arm_split_if_current(id, &raw_title, anchor, info.duration_seconds);
                         if fallback {
                             self.retitle_recording(&raw_title, &info);
                         }
@@ -1982,15 +2060,12 @@ impl VibeRadioApp {
                     if !artist.trim().is_empty() && !song.trim().is_empty() =>
                 {
                     let key = crate::duration::cache_key(&artist, &song);
-                    self.verified_durations
-                        .get(&key)
-                        .copied()
-                        .or_else(|| {
-                            self.duration_cache
-                                .get(&key)
-                                .and_then(|result| result.strict.as_ref())
-                                .map(|info| info.duration_seconds)
-                        })
+                    self.verified_durations.get(&key).copied().or_else(|| {
+                        self.duration_cache
+                            .get(&key)
+                            .and_then(|result| result.strict.as_ref())
+                            .map(|info| info.duration_seconds)
+                    })
                 }
                 _ => None,
             };
@@ -2090,7 +2165,8 @@ impl VibeRadioApp {
             }
             if let Some(cached) = self.duration_cache.get(&key).cloned() {
                 if let Some(display) = cached.display.clone() {
-                    self.track_info.insert(raw_title.to_string(), display.clone());
+                    self.track_info
+                        .insert(raw_title.to_string(), display.clone());
                     self.queue_artwork(raw_title, &display);
                     if fallback {
                         self.retitle_recording(raw_title, &display);
@@ -2171,8 +2247,15 @@ impl VibeRadioApp {
             });
         match spawned {
             Ok(_) => {
-                self.duration_poll =
-                    Some((id, raw_title, anchor, rx, key, fallback, candidates));
+                self.duration_poll = Some(DurationPoll {
+                    id,
+                    raw_title,
+                    anchor,
+                    rx,
+                    key,
+                    fallback,
+                    candidates,
+                });
             }
             Err(e) => {
                 log::warn!("could not start the duration lookup: {e}");
@@ -2184,12 +2267,6 @@ impl VibeRadioApp {
     /// Rename the open split file when a fallback lookup recovered the real
     /// artist and title from the station's uploader-style label.
     fn retitle_recording(&mut self, raw_title: &str, info: &TrackInfo) {
-        let format = crate::metadata::default_tag_format(raw_title);
-        let tag = crate::metadata::split_title(raw_title, format);
-        let from = crate::metadata::label(tag.artist.as_deref(), tag.title.as_deref());
-        if from.is_empty() {
-            return;
-        }
         let ids: Vec<PlaybackId> = self.recording_stations.keys().copied().collect();
         for id in ids {
             if self
@@ -2200,6 +2277,21 @@ impl VibeRadioApp {
             {
                 continue;
             }
+            // The recorder labelled the open file with the station's tag
+            // format, so `from` must be built the same way to match it.
+            let custom = self.recording_stations.get(&id).and_then(|station| {
+                self.db
+                    .as_ref()
+                    .and_then(|db| db.custom_tag_format(*station).ok().flatten())
+            });
+            let format = custom
+                .as_deref()
+                .unwrap_or_else(|| crate::metadata::default_tag_format(raw_title));
+            let tag = crate::metadata::split_title(raw_title, format);
+            let from = crate::metadata::label(tag.artist.as_deref(), tag.title.as_deref());
+            if from.is_empty() {
+                continue;
+            }
             self.player
                 .retitle_recording(id, &from, &info.artist, &info.title);
             let track_id = self
@@ -2208,15 +2300,12 @@ impl VibeRadioApp {
                 .and_then(|attempt| attempt.track.as_ref())
                 .map(|track| track.id);
             if let (Some(db), Some(track_id)) = (&self.db, track_id) {
-                if let Err(e) =
-                    db.update_track_metadata(track_id, &info.artist, &info.title)
-                {
+                if let Err(e) = db.update_track_metadata(track_id, &info.artist, &info.title) {
                     log::warn!("could not update the track metadata: {e}");
                 }
             }
             if let Some(track_id) = track_id {
-                if let Some(entry) = self.history.iter_mut().find(|entry| entry.id == track_id)
-                {
+                if let Some(entry) = self.history.iter_mut().find(|entry| entry.id == track_id) {
                     entry.artist = Some(info.artist.clone());
                     entry.song_title = Some(info.title.clone());
                     self.history_version += 1;
@@ -2283,7 +2372,11 @@ impl VibeRadioApp {
         }
         let candidates = Self::catalog_candidates(&artist, &title, raw_title);
         if self.metadata_poll.is_some() {
-            if !self.metadata_pending.iter().any(|pending| pending == raw_title) {
+            if !self
+                .metadata_pending
+                .iter()
+                .any(|pending| pending == raw_title)
+            {
                 self.metadata_pending.push_back(raw_title.to_string());
             }
             return;
@@ -2293,16 +2386,13 @@ impl VibeRadioApp {
 
     /// Try each candidate in order until one yields a display match. A cached
     /// miss is skipped, and a cached hit is used without another request.
-    fn continue_metadata_lookup(
-        &mut self,
-        raw_title: &str,
-        mut candidates: Vec<CatalogCandidate>,
-    ) {
+    fn continue_metadata_lookup(&mut self, raw_title: &str, mut candidates: Vec<CatalogCandidate>) {
         while !candidates.is_empty() {
             let (key, artist, title, fallback) = candidates.remove(0);
             if let Some(cached) = self.duration_cache.get(&key).cloned() {
                 if let Some(display) = cached.display {
-                    self.track_info.insert(raw_title.to_string(), display.clone());
+                    self.track_info
+                        .insert(raw_title.to_string(), display.clone());
                     self.queue_artwork(raw_title, &display);
                     if fallback {
                         self.retitle_recording(raw_title, &display);
@@ -2377,8 +2467,9 @@ impl VibeRadioApp {
                 None => self.live_fingerprint_poll = Some((id, raw_title, anchor, rx, key)),
                 Some(Ok(Some(matched))) => {
                     self.live_fingerprint_retry.remove(&id);
-                    if let Some(seconds) =
-                        matched.expected_duration_seconds.filter(|seconds| *seconds >= 30)
+                    if let Some(seconds) = matched
+                        .expected_duration_seconds
+                        .filter(|seconds| *seconds >= 30)
                     {
                         self.verified_durations.insert(key, seconds);
                         let same_title = self
@@ -2494,7 +2585,81 @@ impl VibeRadioApp {
         self.split_due.insert(id, (raw_title, due));
     }
 
+    /// Restore the saved window size once, save theme and sort changes, and
+    /// remember the window geometry for the next start.
+    fn persist_view_prefs(&mut self, ctx: &egui::Context) {
+        if let Some((size, maximized)) = self.restore_window.take() {
+            if !self.ui.display_mode {
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+                if maximized {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+                }
+            }
+            self.window_geometry = Some((size, maximized));
+        }
+        let (inner, maximized, fullscreen, minimized) = ctx.input(|input| {
+            let viewport = input.viewport();
+            (
+                viewport.inner_rect,
+                viewport.maximized.unwrap_or(false),
+                viewport.fullscreen.unwrap_or(false),
+                viewport.minimized.unwrap_or(false),
+            )
+        });
+        if !fullscreen && !minimized && !self.ui.display_mode {
+            let previous = self.window_geometry.map(|(size, _)| size);
+            // A maximised window keeps the last normal size to return to.
+            let size = match (maximized, inner, previous) {
+                (true, _, Some(previous)) => previous,
+                (_, Some(rect), _) => rect.size(),
+                (_, None, Some(previous)) => previous,
+                (_, None, None) => egui::vec2(1200.0, 800.0),
+            };
+            self.window_geometry = Some((size, maximized));
+        }
+
+        let prefs = (self.ui.theme, self.ui.sort, self.ui.sort_ascending);
+        if self.saved_view_prefs == Some(prefs) {
+            return;
+        }
+        let first = self.saved_view_prefs.is_none();
+        self.saved_view_prefs = Some(prefs);
+        // The first frame only records what was loaded; nothing changed yet.
+        if first {
+            return;
+        }
+        if let Some(db) = &self.db {
+            let result = db
+                .set_setting("ui_theme", prefs.0.as_str())
+                .and_then(|_| db.set_setting("ui_sort", prefs.1.as_str()))
+                .and_then(|_| db.set_setting("ui_sort_ascending", if prefs.2 { "1" } else { "0" }));
+            if let Err(e) = result {
+                log::warn!("could not save the view settings: {e}");
+            }
+        }
+    }
+
+    /// Mute the audible stream without overwriting the station's saved
+    /// volume, or restore the volume it had before.
+    fn toggle_mute(&mut self) {
+        if let Some(volume) = self.muted_volume.take() {
+            self.set_volume(volume);
+            return;
+        }
+        if self.settings.volume <= 0.0 {
+            // Already silent from the slider; unmute to a sensible level.
+            self.set_volume(0.5);
+            return;
+        }
+        self.muted_volume = Some(self.settings.volume);
+        self.settings.volume = 0.0;
+        if let Some(active) = self.player.snapshot().active {
+            self.player.set_stream_volume(active.id, 0.0);
+        }
+    }
+
     fn set_volume(&mut self, volume: f32) {
+        self.muted_volume = None;
         let volume = volume.clamp(0.0, 1.0);
         self.settings.volume = volume;
         let engine = self.player.snapshot();
@@ -2992,8 +3157,7 @@ impl VibeRadioApp {
                 if self.selected_station.is_some_and(|id| ids.contains(&id)) {
                     self.selected_station = None;
                 }
-                self.last_message =
-                    Some(tf("msg.stations_removed", &[&removed.to_string()]));
+                self.last_message = Some(tf("msg.stations_removed", &[&removed.to_string()]));
             }
             Err(e) => {
                 log::warn!("could not remove stations: {e}");
@@ -3014,10 +3178,7 @@ impl VibeRadioApp {
             .resizable(false)
             .open(&mut open)
             .show(ctx, |ui| {
-                ui.label(tf(
-                    "dialog.remove_stations_body",
-                    &[&ids.len().to_string()],
-                ));
+                ui.label(tf("dialog.remove_stations_body", &[&ids.len().to_string()]));
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if ui.button(t("dialog.remove")).clicked() {
@@ -3277,9 +3438,12 @@ impl VibeRadioApp {
             self.known_ids = self.stations.iter().map(|station| station.id).collect();
             self.known_ids_revision = self.library_revision;
         }
-        let result = self
-            .scheduler
-            .tick(&self.schedules, &self.known_ids, now, &scheduler::resolve_local);
+        let result = self.scheduler.tick(
+            &self.schedules,
+            &self.known_ids,
+            now,
+            &scheduler::resolve_local,
+        );
 
         // Persist before effects: a crash after starting a stream must not let
         // the same occurrence start it again on the next launch.
@@ -3400,6 +3564,10 @@ impl VibeRadioApp {
     }
 
     fn split_latest_recording(&mut self) {
+        if self.split_job.is_some() {
+            self.last_message = Some(t("msg.split_busy").to_string());
+            return;
+        }
         let dir = std::path::Path::new(&self.recording_dir);
         let Ok(entries) = std::fs::read_dir(dir) else {
             self.last_message = Some(t("msg.recording_dir_missing").to_string());
@@ -3446,24 +3614,32 @@ impl VibeRadioApp {
         let station = first
             .get("station")
             .and_then(serde_json::Value::as_str)
-            .unwrap_or("VibeRadio");
-        let Some(audio) = log_audio.or(Some(audio)) else {
-            self.last_message = Some(t("msg.recording_not_found").to_string());
-            return;
-        };
+            .unwrap_or("VibeRadio")
+            .to_string();
+        let audio = log_audio.unwrap_or(audio);
         let out = dir.join("split");
-        match crate::recording::split_continuous_recording(
-            &audio,
-            &log,
-            &out,
-            station,
-            &self.recording_template,
-        ) {
-            Ok(files) => {
-                self.last_message = Some(tf(
-                    "msg.split_done",
-                    &[&files.len().to_string(), &out.display().to_string()],
-                ));
+        let template = self.recording_template.clone();
+        // A multi-hour recording is hundreds of megabytes; copy it on a worker
+        // so the window keeps repainting.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("viberadio-split".to_string())
+            .spawn(move || {
+                let message = match crate::recording::split_continuous_recording(
+                    &audio, &log, &out, &station, &template,
+                ) {
+                    Ok(files) => tf(
+                        "msg.split_done",
+                        &[&files.len().to_string(), &out.display().to_string()],
+                    ),
+                    Err(e) => tf("msg.split_failed", &[&e.to_string()]),
+                };
+                let _ = tx.send(message);
+            });
+        match spawned {
+            Ok(_) => {
+                self.split_job = Some(rx);
+                self.last_message = Some(t("msg.splitting").to_string());
             }
             Err(e) => self.last_message = Some(tf("msg.split_failed", &[&e.to_string()])),
         }
@@ -3549,8 +3725,7 @@ impl VibeRadioApp {
         let entries: Vec<WishFileEntry> = match serde_json::from_str(&text) {
             Ok(entries) => entries,
             Err(e) => {
-                self.last_message =
-                    Some(tf("msg.wishlist_import_failed", &[&e.to_string()]));
+                self.last_message = Some(tf("msg.wishlist_import_failed", &[&e.to_string()]));
                 return;
             }
         };
@@ -3664,8 +3839,8 @@ impl VibeRadioApp {
     fn want_current_track(&mut self) {
         let engine = self.player.snapshot();
         // Use the immediate title for the wish, not the catalog display title.
-        let Some(stream) = selected_stream(&engine, self.selected_station)
-            .or_else(|| engine.active.as_ref())
+        let Some(stream) =
+            selected_stream(&engine, self.selected_station).or(engine.active.as_ref())
         else {
             self.last_message = Some(t("msg.no_track").to_string());
             return;
@@ -3748,8 +3923,7 @@ impl VibeRadioApp {
         if self
             .duration_poll
             .as_ref()
-            .map(|(id, ..)| *id == playback_id)
-            .unwrap_or(false)
+            .is_some_and(|poll| poll.id == playback_id)
         {
             self.duration_poll = None;
         }
@@ -3899,12 +4073,14 @@ impl VibeRadioApp {
             // audio is shorter than the pre-fingerprint minimum.
             config.keep_short = true;
             config.wishlist = self.wishlist.clone();
-            config.tag_format = stream.station_id.and_then(|id| {
-                self.db
-                    .as_ref()
-                    .and_then(|db| db.custom_tag_format(id).ok().flatten())
-            });
         }
+        // The recorder splits every later title with this format, so it must
+        // match the format used for the first label below.
+        config.tag_format = stream.station_id.and_then(|id| {
+            self.db
+                .as_ref()
+                .and_then(|db| db.custom_tag_format(id).ok().flatten())
+        });
         config.one_shot = one_shot;
         let station = stream
             .station_id
@@ -3988,11 +4164,7 @@ impl VibeRadioApp {
         self.start_background_stream(station_id, true)
     }
 
-    fn start_background_stream(
-        &mut self,
-        station_id: Uuid,
-        watch: bool,
-    ) -> Option<PlaybackId> {
+    fn start_background_stream(&mut self, station_id: Uuid, watch: bool) -> Option<PlaybackId> {
         let station = self
             .stations
             .iter()
@@ -4057,30 +4229,12 @@ impl VibeRadioApp {
             .filter(|station| station.watched)
             .map(|station| station.id)
             .collect();
-        let watched_set: HashSet<Uuid> = watched.iter().copied().collect();
-        let live: HashSet<PlaybackId> = engine.streams.iter().map(|stream| stream.id).collect();
-        self.watch_streams
-            .retain(|station_id, id| watched_set.contains(station_id) && live.contains(id));
-        for station_id in watched {
-            if self.watch_streams.contains_key(&station_id) {
-                continue;
-            }
-            if let Some(existing) = engine
-                .streams
-                .iter()
-                .find(|stream| stream.station_id == Some(station_id) && stream.watching)
-            {
-                self.watch_streams.insert(station_id, existing.id);
-                continue;
-            }
-            // A manual recording already captures this station.
-            if engine
-                .streams
-                .iter()
-                .any(|stream| stream.station_id == Some(station_id) && stream.record_only)
-            {
-                continue;
-            }
+        let plan = plan_watch_streams(&watched, &self.watch_streams, &engine.streams);
+        for id in plan.stop {
+            self.stop_one_stream(id);
+        }
+        self.watch_streams = plan.keep;
+        for station_id in plan.start {
             if let Some(id) = self.start_watch_stream(station_id) {
                 self.watch_streams.insert(station_id, id);
             }
@@ -4124,23 +4278,13 @@ impl VibeRadioApp {
         let mut record = false;
         let mut activate = false;
         for hit in &hits {
-            match hit.action.trim().to_ascii_lowercase().as_str() {
-                "record" => record = true,
-                "activate" | "play" => activate = true,
-                "record+activate" | "record_activate" => {
-                    record = true;
-                    activate = true;
-                }
-                _ => {}
-            }
+            record |= hit.records();
+            activate |= hit.activates();
         }
         let mut done: Vec<&str> = Vec::new();
         let mut record_failed = false;
         if record {
-            let watching = self
-                .watch_streams
-                .values()
-                .any(|watch_id| *watch_id == id);
+            let watching = self.watch_streams.values().any(|watch_id| *watch_id == id);
             let already_recording = self
                 .player
                 .snapshot()
@@ -4197,7 +4341,7 @@ impl VibeRadioApp {
         );
         // A refused record already set the specific reason (low disk or
         // quality filter); do not replace it with a generic hit toast.
-        if !(record_failed && !activate) {
+        if !record_failed || activate {
             self.last_message = Some(tf(
                 "msg.wish_hit",
                 &[&format!("{} ({detail})", labels.join("; "))],
@@ -4269,8 +4413,7 @@ impl VibeRadioApp {
                 self.recording_stations.insert(id, station_id);
                 self.recording_splits.insert(id, true);
                 self.recording_started_at.insert(id, Utc::now());
-                self.recording_labels
-                    .insert(id, raw_title.to_string());
+                self.recording_labels.insert(id, raw_title.to_string());
                 if let (Some(db), Some(attempt)) = (&self.db, self.attempts.get(&id)) {
                     if let Err(e) = db.set_play_instance_recording(attempt.instance_id, true) {
                         log::warn!("could not mark the attempt as recording: {e}");
@@ -4281,8 +4424,7 @@ impl VibeRadioApp {
             // Already recording this stream; the wish is satisfied.
             Ok(false) => true,
             Err(e) => {
-                self.last_message =
-                    Some(tf("msg.recording_start_failed", &[&e.to_string()]));
+                self.last_message = Some(tf("msg.recording_start_failed", &[&e.to_string()]));
                 false
             }
         }
@@ -4445,10 +4587,8 @@ impl VibeRadioApp {
                         "recording {id}: {} has an audio gap; not verifying it",
                         file.path.display()
                     );
-                    self.last_message = Some(tf(
-                        "msg.recording_gap",
-                        &[&file.path.display().to_string()],
-                    ));
+                    self.last_message =
+                        Some(tf("msg.recording_gap", &[&file.path.display().to_string()]));
                 } else if file.unverified {
                     self.start_wish_verify(vec![file.path]);
                 } else {
@@ -4483,7 +4623,11 @@ impl VibeRadioApp {
             .name("viberadio-wish-verify".to_string())
             .spawn(move || {
                 let key = (!key.is_empty()).then_some(key.as_str());
-                let _ = tx.send(crate::fingerprint::verify_wishes(&worker_paths, key, &wishes));
+                let _ = tx.send(crate::fingerprint::verify_wishes(
+                    &worker_paths,
+                    key,
+                    &wishes,
+                ));
             });
         match spawned {
             Ok(_) => {
@@ -4528,8 +4672,9 @@ impl VibeRadioApp {
     /// Fingerprint the exact files a finished recording kept.
     fn start_fingerprint_paths(&mut self, paths: Vec<std::path::PathBuf>) {
         let mut added = false;
+        let has_key = !self.acoustid_api_key.trim().is_empty();
         for path in paths {
-            if crate::fingerprint::sidecar_path(&path).exists()
+            if !crate::fingerprint::needs_fingerprint(&path, has_key)
                 || self.pending_fingerprint.contains(&path)
                 || self.fingerprint_active.contains(&path)
             {
@@ -4734,12 +4879,33 @@ impl VibeRadioApp {
 
     fn library_stats(&self) -> LibraryStats {
         let shown = |station: &Station| self.ui.show_broken || !station.broken;
-        let mut genres: BTreeMap<String, usize> = BTreeMap::new();
+        // Group genres case-insensitively after dropping decoration, so
+        // "#90s", "90s" and "90S" are one entry. The label is the spelling
+        // most stations use.
+        let mut grouped: BTreeMap<String, (HashMap<&str, usize>, usize)> = BTreeMap::new();
         for station in self.stations.iter().filter(|station| shown(station)) {
-            if let Some(genre) = station.genre.as_deref().filter(|genre| !genre.is_empty()) {
-                *genres.entry(genre.to_string()).or_insert(0) += 1;
+            if let Some(genre) = crate::models::clean_genre(station.genre.as_deref()) {
+                let entry = grouped.entry(genre.to_lowercase()).or_default();
+                *entry.0.entry(genre).or_insert(0) += 1;
+                entry.1 += 1;
             }
         }
+        let mut genres: Vec<(String, usize)> = grouped
+            .into_values()
+            .map(|(spellings, count)| {
+                let label = spellings
+                    .into_iter()
+                    .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(a.0)))
+                    .map(|(spelling, _)| spelling.to_string())
+                    .unwrap_or_default();
+                (label, count)
+            })
+            .collect();
+        // Largest first; ties alphabetical.
+        genres.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
+        });
         let recent: HashSet<Uuid> = self.history.iter().map(|entry| entry.station_id).collect();
         LibraryStats {
             total: self
@@ -4765,7 +4931,7 @@ impl VibeRadioApp {
                 .iter()
                 .filter(|station| station.broken)
                 .count(),
-            genres: genres.into_iter().collect(),
+            genres,
         }
     }
 
@@ -4858,6 +5024,7 @@ impl VibeRadioApp {
                 }
             }
             Action::SetVolume(volume) => self.set_volume(volume),
+            Action::ToggleMute => self.toggle_mute(),
             Action::SetStreamVolume(id, volume) => self.set_stream_volume(id, volume),
             Action::OpenAddStation => self.add_station.showing = true,
             Action::ImportRadioNet => self.start_radionet_import(),
@@ -4945,6 +5112,18 @@ impl VibeRadioApp {
     ) -> (Vec<Action>, bool) {
         let focused = ctx.memory(|memory| memory.focused());
         let editing = focused.is_some();
+        let (up, down, page_up, page_down, home, end, enter, mute) = ctx.input(|input| {
+            (
+                input.key_pressed(egui::Key::ArrowUp),
+                input.key_pressed(egui::Key::ArrowDown),
+                input.key_pressed(egui::Key::PageUp),
+                input.key_pressed(egui::Key::PageDown),
+                input.key_pressed(egui::Key::Home),
+                input.key_pressed(egui::Key::End),
+                input.key_pressed(egui::Key::Enter),
+                input.key_pressed(egui::Key::Num0) || input.key_pressed(egui::Key::M),
+            )
+        });
         let (space, left, right, slash, escape, debug, history, record, settings, mini, ctrl) = ctx
             .input(|input| {
                 (
@@ -5002,11 +5181,65 @@ impl VibeRadioApp {
             }
         }
 
+        // Move the selection through the visible list; Enter plays it.
+        let step: Option<i64> = if up {
+            Some(-1)
+        } else if down {
+            Some(1)
+        } else if page_up {
+            Some(-ui::KEYBOARD_PAGE_ROWS)
+        } else if page_down {
+            Some(ui::KEYBOARD_PAGE_ROWS)
+        } else if home {
+            Some(i64::MIN)
+        } else if end {
+            Some(i64::MAX)
+        } else {
+            None
+        };
+        if let Some(step) = step.filter(|_| !ctrl && !self.ui.display_mode) {
+            self.ensure_view();
+            let order = &self.view_indices;
+            if !order.is_empty() {
+                let current = self.selected_station.and_then(|id| {
+                    order
+                        .iter()
+                        .position(|&index| self.stations.get(index).map(|s| s.id) == Some(id))
+                });
+                let last = order.len() as i64 - 1;
+                let target = match (current, step) {
+                    (_, i64::MIN) => 0,
+                    (_, i64::MAX) => last,
+                    (None, step) if step < 0 => last,
+                    (None, _) => 0,
+                    (Some(position), step) => (position as i64).saturating_add(step).clamp(0, last),
+                } as usize;
+                if let Some(station) = self.stations.get(order[target]) {
+                    let id = station.id;
+                    self.ui.selected_stations.clear();
+                    self.ui.selected_stations.insert(id);
+                    self.ui.selection_anchor = Some(id);
+                    self.ui.scroll_to_row = Some(target);
+                    actions.push(Action::Select(id));
+                }
+            }
+        }
+        if enter && !self.ui.display_mode {
+            if let Some(id) = self.selected_station {
+                actions.push(Action::Play(id));
+            }
+        }
+        if mute && !ctrl {
+            actions.push(Action::ToggleMute);
+        }
+
         if space {
+            // Watched stations keep record-only background streams alive, so
+            // only an audible stream counts as "playing" here.
             let any_playing = engine
                 .streams
                 .iter()
-                .any(|stream| stream.status.is_active());
+                .any(|stream| !stream.record_only && stream.status.is_active());
             if any_playing {
                 actions.push(Action::StopAll);
             } else if let Some(id) = self.selected_station {
@@ -5024,7 +5257,13 @@ impl VibeRadioApp {
             ));
         }
         if ctrl && (left || right) {
-            let ids: Vec<PlaybackId> = engine.streams.iter().map(|stream| stream.id).collect();
+            // Record-only streams cannot become the active stream.
+            let ids: Vec<PlaybackId> = engine
+                .streams
+                .iter()
+                .filter(|stream| !stream.record_only)
+                .map(|stream| stream.id)
+                .collect();
             if !ids.is_empty() {
                 let current = engine.active.as_ref().map(|stream| stream.id);
                 let position =
@@ -5261,15 +5500,51 @@ impl VibeRadioApp {
                     .num_columns(2)
                     .spacing([ui::space::M, ui::space::XS])
                     .show(ui, |ui| {
-                        row(ui, t("station_info.genre"), info_value(station.genre.as_deref()).unwrap_or(t("station_info.empty")));
-                        row(ui, t("station_info.country"), info_value(station.country.as_deref()).unwrap_or(t("station_info.empty")));
-                        row(ui, t("station_info.city"), info_value(station.city.as_deref()).unwrap_or(t("station_info.empty")));
-                        row(ui, t("station_info.codec"), info_value(station.codec.as_deref()).unwrap_or(t("station_info.empty")));
+                        row(
+                            ui,
+                            t("station_info.genre"),
+                            info_value(station.genre.as_deref()).unwrap_or(t("station_info.empty")),
+                        );
+                        row(
+                            ui,
+                            t("station_info.country"),
+                            info_value(station.country.as_deref())
+                                .unwrap_or(t("station_info.empty")),
+                        );
+                        row(
+                            ui,
+                            t("station_info.city"),
+                            info_value(station.city.as_deref()).unwrap_or(t("station_info.empty")),
+                        );
+                        row(
+                            ui,
+                            t("station_info.codec"),
+                            info_value(station.codec.as_deref()).unwrap_or(t("station_info.empty")),
+                        );
                         row(ui, t("station_info.bitrate"), &bitrate);
-                        row(ui, t("station_info.source"), info_value(station.source_id.as_deref()).unwrap_or(t("station_info.empty")));
-                        row(ui, t("station_info.added"), info_value(station.date_added.as_deref()).unwrap_or(t("station_info.empty")));
-                        row(ui, t("station_info.last_played"), info_value(station.date_last_played.as_deref()).unwrap_or(t("station_info.empty")));
-                        row(ui, t("station_info.play_count"), &station.play_count.to_string());
+                        row(
+                            ui,
+                            t("station_info.source"),
+                            info_value(station.source_id.as_deref())
+                                .unwrap_or(t("station_info.empty")),
+                        );
+                        row(
+                            ui,
+                            t("station_info.added"),
+                            info_value(station.date_added.as_deref())
+                                .unwrap_or(t("station_info.empty")),
+                        );
+                        row(
+                            ui,
+                            t("station_info.last_played"),
+                            info_value(station.date_last_played.as_deref())
+                                .unwrap_or(t("station_info.empty")),
+                        );
+                        row(
+                            ui,
+                            t("station_info.play_count"),
+                            &station.play_count.to_string(),
+                        );
                     });
                 if let Some(tags) = info_value(station.tags.as_deref()) {
                     ui.add_space(ui::space::S);
@@ -5653,8 +5928,7 @@ impl VibeRadioApp {
     }
 }
 
-/// Filter and sort the library. Kept free of app state so the view logic is
-/// testable without constructing a database, an engine or a window.
+/// Download and decode an artwork image on the calling (worker) thread.
 fn fetch_artwork(url: &str) -> Result<Option<DecodedArtwork>, String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -5663,7 +5937,7 @@ fn fetch_artwork(url: &str) -> Result<Option<DecodedArtwork>, String> {
     runtime.block_on(async {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(12))
-            .user_agent("VibeRadio/0.1")
+            .user_agent(crate::USER_AGENT)
             .build()
             .map_err(|e| e.to_string())?;
         let response = client.get(url).send().await.map_err(|e| e.to_string())?;
@@ -5705,10 +5979,10 @@ fn recording_summary_message(summary: &RecordedSummary) -> String {
 /// The now-playing label for the selected station, never another stream's.
 /// The stream that represents the selected station: the active playback first,
 /// then its background watch stream, then any stream for that station.
-fn selected_stream<'a>(
-    engine: &'a crate::player::EngineSnapshot,
+fn selected_stream(
+    engine: &crate::player::EngineSnapshot,
     selected: Option<Uuid>,
-) -> Option<&'a crate::player::StreamSnapshot> {
+) -> Option<&crate::player::StreamSnapshot> {
     let selected = selected?;
     engine
         .active
@@ -5730,10 +6004,10 @@ fn selected_stream<'a>(
         })
 }
 
-fn selected_now_playing<'a>(
-    engine: &'a crate::player::EngineSnapshot,
+fn selected_now_playing(
+    engine: &crate::player::EngineSnapshot,
     selected: Option<Uuid>,
-) -> Option<&'a str> {
+) -> Option<&str> {
     selected_stream(engine, selected)
         .and_then(|stream| {
             stream
@@ -5842,6 +6116,59 @@ pub(crate) fn recording_quality_allowed(
     true
 }
 
+/// What [`VibeRadioApp::ensure_watch_streams`] must do this frame.
+#[derive(Debug, Default, PartialEq)]
+struct WatchPlan {
+    /// Dead watch streams to remove from the engine.
+    stop: Vec<PlaybackId>,
+    /// The station → watch stream map after this frame.
+    keep: HashMap<Uuid, PlaybackId>,
+    /// Watched stations that need a new watch stream.
+    start: Vec<Uuid>,
+}
+
+/// Decide which watch streams to keep, adopt, stop and start.
+///
+/// A stream that ran out of reconnect attempts stays in the engine in Error
+/// until it is stopped. It is stopped and replaced here; otherwise a station
+/// outage of a few minutes would end wish monitoring for good (and keep its
+/// rolling buffer in memory). Only active streams are kept or adopted.
+fn plan_watch_streams(
+    watched: &[Uuid],
+    current: &HashMap<Uuid, PlaybackId>,
+    streams: &[crate::player::StreamSnapshot],
+) -> WatchPlan {
+    let mut plan = WatchPlan {
+        stop: streams
+            .iter()
+            .filter(|stream| stream.watching && !stream.status.is_active())
+            .map(|stream| stream.id)
+            .collect(),
+        ..Default::default()
+    };
+    let alive = |id: PlaybackId| {
+        streams
+            .iter()
+            .any(|stream| stream.id == id && stream.status.is_active())
+    };
+    for &station_id in watched {
+        if let Some(&id) = current.get(&station_id).filter(|id| alive(**id)) {
+            plan.keep.insert(station_id, id);
+            continue;
+        }
+        let mut live = streams
+            .iter()
+            .filter(|stream| stream.station_id == Some(station_id) && stream.status.is_active());
+        if let Some(existing) = live.clone().find(|stream| stream.watching) {
+            plan.keep.insert(station_id, existing.id);
+        } else if !live.any(|stream| stream.record_only) {
+            // A manual recording already captures the station otherwise.
+            plan.start.push(station_id);
+        }
+    }
+    plan
+}
+
 fn next_sleep_minutes(current: u32) -> u32 {
     match current {
         0 => 15,
@@ -5896,10 +6223,19 @@ fn build_view(
 ) -> Vec<usize> {
     let keys: Vec<StationKeys> = stations.iter().map(StationKeys::new).collect();
     build_view_indexed(
-        stations, &keys, recent, filter, search, sort, ascending, show_broken,
+        stations,
+        &keys,
+        recent,
+        filter,
+        search,
+        sort,
+        ascending,
+        show_broken,
     )
 }
 
+/// Filter and sort the library. Kept free of app state so the view logic is
+/// testable without constructing a database, an engine or a window.
 fn build_view_indexed(
     stations: &[Station],
     keys: &[StationKeys],
@@ -5911,6 +6247,12 @@ fn build_view_indexed(
     show_broken: bool,
 ) -> Vec<usize> {
     let needle = search.trim().to_lowercase();
+    let genre_filter = match filter {
+        LibraryFilter::Genre(genre) => crate::models::clean_genre(Some(genre))
+            .unwrap_or(genre)
+            .to_lowercase(),
+        _ => String::new(),
+    };
     let mut indices: Vec<usize> = stations
         .iter()
         .enumerate()
@@ -5923,7 +6265,7 @@ fn build_view_indexed(
                 LibraryFilter::Favorites => station.is_favorite,
                 LibraryFilter::RecentlyPlayed => recent.contains(&station.id),
                 LibraryFilter::Watched => station.watched,
-                LibraryFilter::Genre(genre) => station.genre.as_deref() == Some(genre.as_str()),
+                LibraryFilter::Genre(_) => keys[*index].lower_genre == genre_filter,
             };
             filter_match && (needle.is_empty() || keys[*index].haystack.contains(&needle))
         })
@@ -5935,10 +6277,19 @@ fn build_view_indexed(
         let b = &stations[*right];
         let ka = &keys[*left];
         let kb = &keys[*right];
+        // Stations missing the sorted field go last in either direction, so
+        // a descending bitrate sort starts with real values, not dashes.
+        let bitrate = |station: &Station| station.bitrate.filter(|value| *value > 0);
+        let (missing_a, missing_b) = match sort {
+            SortKey::Name => (false, false),
+            SortKey::Genre => (ka.lower_genre.is_empty(), kb.lower_genre.is_empty()),
+            SortKey::Bitrate => (bitrate(a).is_none(), bitrate(b).is_none()),
+            SortKey::Country => (ka.lower_country.is_empty(), kb.lower_country.is_empty()),
+        };
         let ordering = match sort {
-            SortKey::Name => ka.lower_name.cmp(&kb.lower_name),
+            SortKey::Name => ka.sort_name.cmp(&kb.sort_name),
             SortKey::Genre => ka.lower_genre.cmp(&kb.lower_genre),
-            SortKey::Bitrate => a.bitrate.cmp(&b.bitrate),
+            SortKey::Bitrate => bitrate(a).cmp(&bitrate(b)),
             SortKey::Country => ka.lower_country.cmp(&kb.lower_country),
         };
         let ordering = if ascending {
@@ -5946,7 +6297,10 @@ fn build_view_indexed(
         } else {
             ordering.reverse()
         };
-        ordering.then_with(|| ka.lower_name.cmp(&kb.lower_name))
+        missing_a
+            .cmp(&missing_b)
+            .then(ordering)
+            .then_with(|| ka.sort_name.cmp(&kb.sort_name))
     });
     indices
 }
@@ -5957,14 +6311,17 @@ impl eframe::App for VibeRadioApp {
         // only when the set of scripts actually changes.
         if self.font_revision != self.library_revision {
             self.font_revision = self.library_revision;
-            let scripts =
-                crate::fonts::scripts_in(self.stations.iter().map(|s| s.name.as_str()));
+            let scripts = crate::fonts::scripts_in(self.stations.iter().map(|s| s.name.as_str()));
             if scripts != self.font_scripts {
                 self.font_scripts = scripts;
                 crate::ui::theme::install_fonts(ctx, scripts);
             }
         }
-        if self.coordinator.as_ref().is_some_and(Coordinator::is_finished) {
+        if self
+            .coordinator
+            .as_ref()
+            .is_some_and(Coordinator::is_finished)
+        {
             self.coordinator = None;
             self.last_message = Some(t("msg.coordinator_stopped").to_string());
         }
@@ -5989,6 +6346,7 @@ impl eframe::App for VibeRadioApp {
                 TrayEvent::ToggleMini => self.mini_open = !self.mini_open,
                 TrayEvent::TogglePlayback => self.toggle_playback(),
                 TrayEvent::Quit => {
+                    self.quitting = true;
                     self.stop_all_streams();
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
@@ -6002,18 +6360,39 @@ impl eframe::App for VibeRadioApp {
             self.tray = None;
         }
 
+        // Keep running when the window is closed: minimise instead of
+        // quitting. The window is not hidden outright, because the tray's
+        // Show relies on the UI still receiving frames, which a minimised
+        // window does and an invisible one may not.
+        if ctx.input(|i| i.viewport().close_requested())
+            && self.close_to_tray
+            && self.tray.is_some()
+            && !self.quitting
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            if !self.tray_hint_shown {
+                self.tray_hint_shown = true;
+                self.last_message = Some(t("msg.kept_running").to_string());
+            }
+        }
+
         // F11 toggles the media-centre view; Escape leaves it (or closes the
         // station-info window first).
         if ctx.input(|i| i.key_pressed(egui::Key::F11)) {
             self.ui.display_mode = !self.ui.display_mode;
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if (self.ui.show_station_info || self.ui.display_mode)
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            // Consumed, so the shortcut handler does not also clear the search.
             if self.ui.show_station_info {
                 self.ui.show_station_info = false;
-            } else if self.ui.display_mode {
+            } else {
                 self.ui.display_mode = false;
             }
         }
+        self.persist_view_prefs(ctx);
         if self.ui.display_mode != self.display_applied {
             self.display_applied = self.ui.display_mode;
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.ui.display_mode));
@@ -6056,6 +6435,7 @@ impl eframe::App for VibeRadioApp {
                     ctx.send_viewport_cmd_to(root, egui::ViewportCommand::Focus);
                 }
                 MediaEvent::Quit => {
+                    self.quitting = true;
                     self.stop_all_streams();
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
@@ -6131,9 +6511,7 @@ impl eframe::App for VibeRadioApp {
                         ],
                     ))
                 }
-                Err(e) => {
-                    self.last_message = Some(tf("msg.wish_verify_failed", &[&e]))
-                }
+                Err(e) => self.last_message = Some(tf("msg.wish_verify_failed", &[&e])),
             }
             // A second recording may have finished while this one was checked.
             self.start_wish_verify(Vec::new());
@@ -6165,10 +6543,8 @@ impl eframe::App for VibeRadioApp {
                 Err(e) => self.last_message = Some(tf("msg.fingerprint_failed", &[&e])),
             }
             for path in retries {
-                self.fingerprint_retry.insert(
-                    path,
-                    (Instant::now() + Duration::from_secs(30), 3),
-                );
+                self.fingerprint_retry
+                    .insert(path, (Instant::now() + Duration::from_secs(30), 3));
             }
             // A song may have completed while this batch was running.
             self.start_fingerprint_paths(Vec::new());
@@ -6184,7 +6560,8 @@ impl eframe::App for VibeRadioApp {
                 .map(|(path, (_, attempts))| (path.clone(), *attempts));
             if let Some((path, attempts)) = retry {
                 self.fingerprint_retry.remove(&path);
-                if attempts > 0 && !crate::fingerprint::sidecar_path(&path).exists() {
+                let has_key = !self.acoustid_api_key.trim().is_empty();
+                if attempts > 0 && crate::fingerprint::needs_fingerprint(&path, has_key) {
                     self.fingerprint_retry.insert(
                         path.clone(),
                         (
@@ -6195,6 +6572,18 @@ impl eframe::App for VibeRadioApp {
                     self.start_fingerprint_paths(vec![path]);
                 }
             }
+        }
+
+        let split = match self.split_job.as_ref().map(|rx| rx.try_recv()) {
+            Some(Ok(message)) => Some(message),
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+                Some(tf("msg.split_failed", &["the split worker stopped"]))
+            }
+            _ => None,
+        };
+        if let Some(message) = split {
+            self.split_job = None;
+            self.last_message = Some(message);
         }
 
         let organized = match self.verified_organize.as_ref().map(|rx| rx.try_recv()) {
@@ -6349,12 +6738,9 @@ impl eframe::App for VibeRadioApp {
                 self.sleep_minutes = 0;
                 if self.sleep_shutdown {
                     match crate::system::shutdown() {
-                        Ok(()) => {
-                            self.last_message = Some(t("msg.shutdown_requested").to_string())
-                        }
+                        Ok(()) => self.last_message = Some(t("msg.shutdown_requested").to_string()),
                         Err(e) => {
-                            self.last_message =
-                                Some(tf("msg.shutdown_failed", &[&e.to_string()]))
+                            self.last_message = Some(tf("msg.shutdown_failed", &[&e.to_string()]))
                         }
                     }
                 } else {
@@ -6721,9 +7107,7 @@ impl eframe::App for VibeRadioApp {
                             .max_height(320.0)
                             .show(ui, |ui| {
                                 let mut shown = 0usize;
-                                for entry in
-                                    self.wishlist.iter().filter(|entry| matches(entry))
-                                {
+                                for entry in self.wishlist.iter().filter(|entry| matches(entry)) {
                                     shown += 1;
                                     ui.horizontal(|ui| {
                                         let artist = entry.artist.as_deref().unwrap_or("*");
@@ -6733,10 +7117,7 @@ impl eframe::App for VibeRadioApp {
                                             entry.action,
                                             compare_label(entry.compare)
                                         ));
-                                        if ui
-                                            .small_button(t("wishlist.remove"))
-                                            .clicked()
-                                        {
+                                        if ui.small_button(t("wishlist.remove")).clicked() {
                                             remove = Some(entry.id);
                                         }
                                     });
@@ -6806,10 +7187,7 @@ impl eframe::App for VibeRadioApp {
                                         row.artist.as_deref().unwrap_or(""),
                                         row.song_title.as_deref().unwrap_or("")
                                     ));
-                                    if ui
-                                        .small_button(t("watch_history.wish"))
-                                        .clicked()
-                                    {
+                                    if ui.small_button(t("watch_history.wish")).clicked() {
                                         wish = Some((
                                             row.artist.clone(),
                                             row.song_title.clone().unwrap_or_default(),
@@ -6984,13 +7362,11 @@ impl eframe::App for VibeRadioApp {
                             ui.horizontal(|ui| {
                                 ui.text_edit_singleline(&mut self.recording_dir);
                                 if ui.small_button(t("settings.open_folder")).clicked() {
-                                    if let Err(e) = crate::system::open_path(
-                                        std::path::Path::new(self.recording_dir.trim()),
-                                    ) {
-                                        self.last_message = Some(tf(
-                                            "msg.open_folder_failed",
-                                            &[&e.to_string()],
-                                        ));
+                                    if let Err(e) = crate::system::open_path(std::path::Path::new(
+                                        self.recording_dir.trim(),
+                                    )) {
+                                        self.last_message =
+                                            Some(tf("msg.open_folder_failed", &[&e.to_string()]));
                                     }
                                 }
                             });
@@ -7003,22 +7379,16 @@ impl eframe::App for VibeRadioApp {
                                 Local::now(),
                             );
                             ui.label(
-                                egui::RichText::new(tf(
-                                    "settings.template_preview",
-                                    &[&preview],
-                                ))
-                                .size(12.0)
-                                .color(theme.text_secondary),
+                                egui::RichText::new(tf("settings.template_preview", &[&preview]))
+                                    .size(12.0)
+                                    .color(theme.text_secondary),
                             );
                             let unknown =
                                 crate::recording::unknown_tokens(&self.recording_template);
                             if !unknown.is_empty() {
                                 ui.colored_label(
                                     ui.visuals().warn_fg_color,
-                                    tf(
-                                        "settings.template_unknown",
-                                        &[&unknown.join(", ")],
-                                    ),
+                                    tf("settings.template_unknown", &[&unknown.join(", ")]),
                                 );
                             }
                             ui.horizontal(|ui| {
@@ -7069,10 +7439,7 @@ impl eframe::App for VibeRadioApp {
                                     .size(12.0)
                                     .color(theme.text_secondary),
                             );
-                            ui.checkbox(
-                                &mut self.recording_keep_best,
-                                t("settings.keep_best"),
-                            );
+                            ui.checkbox(&mut self.recording_keep_best, t("settings.keep_best"));
                             ui.label(
                                 egui::RichText::new(t("settings.keep_best_note"))
                                     .size(12.0)
@@ -7162,12 +7529,24 @@ impl eframe::App for VibeRadioApp {
                             });
                             ui.separator();
                             ui.strong(t("settings.sleep"));
-                            ui.checkbox(
-                                &mut self.sleep_shutdown,
-                                t("settings.sleep_shutdown"),
-                            );
+                            ui.checkbox(&mut self.sleep_shutdown, t("settings.sleep_shutdown"));
                             ui.label(
                                 egui::RichText::new(t("settings.sleep_shutdown_note"))
+                                    .size(12.0)
+                                    .color(theme.text_secondary),
+                            );
+                            ui.separator();
+                            ui.strong(t("settings.window"));
+                            ui.add_enabled(
+                                self.tray.is_some(),
+                                egui::Checkbox::new(
+                                    &mut self.close_to_tray,
+                                    t("settings.close_to_tray"),
+                                ),
+                            )
+                            .on_disabled_hover_text(t("settings.close_to_tray_unavailable"));
+                            ui.label(
+                                egui::RichText::new(t("settings.close_to_tray_note"))
                                     .size(12.0)
                                     .color(theme.text_secondary),
                             );
@@ -7300,10 +7679,8 @@ impl eframe::App for VibeRadioApp {
                         "recording_keep_best",
                         if self.recording_keep_best { "1" } else { "0" },
                     );
-                    let _ = db.set_setting(
-                        "recording_min_kbps",
-                        &self.recording_min_kbps.to_string(),
-                    );
+                    let _ =
+                        db.set_setting("recording_min_kbps", &self.recording_min_kbps.to_string());
                     let _ = db.set_setting("recording_codec", &self.recording_codec);
                     let _ = db.set_setting("acoustid_api_key", self.acoustid_api_key.trim());
                     let _ = db.set_setting(
@@ -7314,14 +7691,13 @@ impl eframe::App for VibeRadioApp {
                         "recording_min_fingerprint_seconds",
                         &self.recording_min_fingerprint_seconds.to_string(),
                     );
-                    let _ = db.set_setting(
-                        "watch_buffer_mb",
-                        &self.watch_buffer_mb.to_string(),
-                    );
+                    let _ = db.set_setting("watch_buffer_mb", &self.watch_buffer_mb.to_string());
                     let _ = db.set_setting(
                         "sleep_shutdown",
                         if self.sleep_shutdown { "1" } else { "0" },
                     );
+                    let _ =
+                        db.set_setting("close_to_tray", if self.close_to_tray { "1" } else { "0" });
                     let _ = db.set_setting("output_device", &self.output_device);
                     let _ =
                         db.set_setting("stream_buffer_secs", &self.stream_buffer_secs.to_string());
@@ -7417,8 +7793,7 @@ impl eframe::App for VibeRadioApp {
             let mut open = true;
             // Follow the selected station, including its background watch
             // stream, not just whichever stream is playing.
-            let stream = selected_stream(&engine, self.selected_station)
-                .or_else(|| engine.active.as_ref());
+            let stream = selected_stream(&engine, self.selected_station).or(engine.active.as_ref());
             let station_id = stream.and_then(|stream| stream.station_id);
             let station_name = station_id
                 .and_then(|id| self.stations.iter().find(|station| station.id == id))
@@ -7479,19 +7854,15 @@ impl eframe::App for VibeRadioApp {
                             .clicked()
                         {
                             if let (Some(db), Some(id)) = (&self.db, station_id) {
-                                match db.set_custom_tag_format(
-                                    id,
-                                    Some(self.tag_format_input.trim()),
-                                ) {
+                                match db
+                                    .set_custom_tag_format(id, Some(self.tag_format_input.trim()))
+                                {
                                     Ok(()) => {
-                                        self.last_message =
-                                            Some(t("msg.format_saved").to_string())
+                                        self.last_message = Some(t("msg.format_saved").to_string())
                                     }
                                     Err(e) => {
-                                        self.last_message = Some(tf(
-                                            "msg.format_save_failed",
-                                            &[&e.to_string()],
-                                        ))
+                                        self.last_message =
+                                            Some(tf("msg.format_save_failed", &[&e.to_string()]))
                                     }
                                 }
                             }
@@ -7598,6 +7969,10 @@ impl eframe::App for VibeRadioApp {
             self.connecting_station = None;
         }
 
+        // Playing another station restores its saved volume, which ends a mute.
+        if self.muted_volume.is_some() && self.settings.volume > 0.0 {
+            self.muted_volume = None;
+        }
         let (mut actions, focus_search) = self.handle_shortcuts(ctx, &engine);
 
         if self.last_heartbeat.elapsed() >= Duration::from_secs(5) {
@@ -7653,7 +8028,11 @@ impl eframe::App for VibeRadioApp {
         }
         self.poll_playlist();
         self.ensure_playlist();
-        let stats_key = (self.library_revision, self.history_version, self.ui.show_broken);
+        let stats_key = (
+            self.library_revision,
+            self.history_version,
+            self.ui.show_broken,
+        );
         if self.stats_key != Some(stats_key) {
             self.stats = self.library_stats();
             self.stats_key = Some(stats_key);
@@ -7736,136 +8115,136 @@ impl eframe::App for VibeRadioApp {
                 &mut actions,
             );
         } else {
-        // Player bar pinned to the bottom, then the optional stream list above it.
-        egui::TopBottomPanel::bottom("player-bar")
-            .exact_height(ui::PLAYER_HEIGHT)
-            .frame(
-                egui::Frame::none()
-                    .fill(theme.bg_player)
-                    .inner_margin(egui::Margin {
-                        left: 12.0,
-                        right: 12.0,
-                        top: 0.0,
-                        bottom: 8.0,
-                    }),
-            )
-            .show(ctx, |ui| {
-                actions.extend(ui::player::render_bar(
-                    ui,
-                    &theme,
-                    &mut self.ui,
-                    &engine,
-                    active_station.as_ref(),
-                    display_track.as_ref(),
-                    self.selected_station,
-                    engine
-                        .active
-                        .as_ref()
-                        .map(|stream| stream.volume)
-                        .unwrap_or(self.settings.volume),
-                    self.sleep_at
-                        .map(|at| at.saturating_duration_since(Instant::now())),
-                    next_schedule
-                        .as_ref()
-                        .map(|(label, tooltip)| (label.as_str(), tooltip.as_str())),
-                ));
-            });
+            // Player bar pinned to the bottom, then the optional stream list above it.
+            egui::TopBottomPanel::bottom("player-bar")
+                .exact_height(ui::PLAYER_HEIGHT)
+                .frame(
+                    egui::Frame::none()
+                        .fill(theme.bg_player)
+                        .inner_margin(egui::Margin {
+                            left: 12.0,
+                            right: 12.0,
+                            top: 0.0,
+                            bottom: 8.0,
+                        }),
+                )
+                .show(ctx, |ui| {
+                    actions.extend(ui::player::render_bar(
+                        ui,
+                        &theme,
+                        &mut self.ui,
+                        &engine,
+                        active_station.as_ref(),
+                        display_track.as_ref(),
+                        self.selected_station,
+                        engine
+                            .active
+                            .as_ref()
+                            .map(|stream| stream.volume)
+                            .unwrap_or(self.settings.volume),
+                        self.sleep_at
+                            .map(|at| at.saturating_duration_since(Instant::now())),
+                        next_schedule
+                            .as_ref()
+                            .map(|(label, tooltip)| (label.as_str(), tooltip.as_str())),
+                    ));
+                });
 
-        if self.ui.show_streams {
-            let cap = (ctx.available_rect().height() * 0.4).max(96.0);
-            let height = ui::player::streams_height(stream_rows.len()).min(cap);
-            egui::TopBottomPanel::bottom("stream-list")
-                .exact_height(height)
+            if self.ui.show_streams {
+                let cap = (ctx.available_rect().height() * 0.4).max(96.0);
+                let height = ui::player::streams_height(stream_rows.len()).min(cap);
+                egui::TopBottomPanel::bottom("stream-list")
+                    .exact_height(height)
+                    .frame(
+                        egui::Frame::none()
+                            .fill(theme.bg_app)
+                            .inner_margin(egui::Margin::symmetric(12.0, 4.0)),
+                    )
+                    .show(ctx, |ui| {
+                        actions.extend(ui::player::render_streams(ui, &theme, &stream_rows));
+                    });
+            }
+
+            egui::SidePanel::left("filter-sidebar")
+                .exact_width(ui::SIDEBAR_WIDTH)
+                .resizable(false)
+                .frame(egui::Frame::none().fill(theme.bg_sidebar))
+                .show(ctx, |ui| {
+                    let seam = ui.max_rect();
+                    ui.painter().line_segment(
+                        [seam.right_top(), seam.right_bottom()],
+                        egui::Stroke::new(1.0, theme.border),
+                    );
+                    actions.extend(ui::sidebar::render(ui, &theme, &mut self.ui, &stats));
+                });
+
+            let playlist_station = self
+                .selected_station
+                .and_then(|id| self.stations.iter().find(|station| station.id == id));
+            let provider_playlist = self.selected_station.and_then(|id| self.playlists.get(&id));
+            let merged = merged_playlist(self.selected_station, &self.history, provider_playlist);
+            let playlist = if merged.entries.is_empty() && merged.next.is_none() {
+                None
+            } else {
+                Some(&merged)
+            };
+            let playlist_error = if playlist.is_some() {
+                None
+            } else {
+                self.selected_station
+                    .and_then(|id| self.playlist_errors.get(&id))
+            };
+            let playlist_loading =
+                self.playlist_fetch.is_some() && playlist.is_none() && playlist_error.is_none();
+            // The panel describes the selected station, so it must not borrow the
+            // title of a different stream that happens to be playing.
+            let selected_now_playing = selected_now_playing(&engine, self.selected_station);
+            egui::SidePanel::right("now-playing")
+                .resizable(true)
+                .default_width(280.0)
+                .width_range(220.0..=420.0)
+                .frame(
+                    egui::Frame::none()
+                        .fill(theme.bg_sidebar)
+                        .inner_margin(egui::Margin::symmetric(12.0, 8.0)),
+                )
+                .show(ctx, |ui| {
+                    let seam = ui.max_rect();
+                    ui.painter().line_segment(
+                        [seam.left_top(), seam.left_bottom()],
+                        egui::Stroke::new(1.0, theme.border),
+                    );
+                    ui::now_playing::render(
+                        ui,
+                        &theme,
+                        playlist_station,
+                        selected_now_playing,
+                        playlist,
+                        playlist_error.map(String::as_str),
+                        playlist_loading,
+                        &mut actions,
+                    );
+                });
+
+            egui::CentralPanel::default()
                 .frame(
                     egui::Frame::none()
                         .fill(theme.bg_app)
-                        .inner_margin(egui::Margin::symmetric(12.0, 4.0)),
+                        .inner_margin(egui::Margin::symmetric(12.0, 8.0)),
                 )
                 .show(ctx, |ui| {
-                    actions.extend(ui::player::render_streams(ui, &theme, &stream_rows));
+                    actions.extend(ui::table::render(
+                        ui,
+                        &theme,
+                        &mut self.ui,
+                        &self.stations,
+                        self.stats.broken,
+                        &self.view_indices,
+                        self.selected_station,
+                        table_active_station,
+                        &live_stations,
+                    ));
                 });
-        }
-
-        egui::SidePanel::left("filter-sidebar")
-            .exact_width(ui::SIDEBAR_WIDTH)
-            .resizable(false)
-            .frame(egui::Frame::none().fill(theme.bg_sidebar))
-            .show(ctx, |ui| {
-                let seam = ui.max_rect();
-                ui.painter().line_segment(
-                    [seam.right_top(), seam.right_bottom()],
-                    egui::Stroke::new(1.0, theme.border),
-                );
-                actions.extend(ui::sidebar::render(ui, &theme, &mut self.ui, &stats));
-            });
-
-        let playlist_station = self
-            .selected_station
-            .and_then(|id| self.stations.iter().find(|station| station.id == id));
-        let provider_playlist = self.selected_station.and_then(|id| self.playlists.get(&id));
-        let merged = merged_playlist(self.selected_station, &self.history, provider_playlist);
-        let playlist = if merged.entries.is_empty() && merged.next.is_none() {
-            None
-        } else {
-            Some(&merged)
-        };
-        let playlist_error = if playlist.is_some() {
-            None
-        } else {
-            self.selected_station
-                .and_then(|id| self.playlist_errors.get(&id))
-        };
-        let playlist_loading =
-            self.playlist_fetch.is_some() && playlist.is_none() && playlist_error.is_none();
-        // The panel describes the selected station, so it must not borrow the
-        // title of a different stream that happens to be playing.
-        let selected_now_playing = selected_now_playing(&engine, self.selected_station);
-        egui::SidePanel::right("now-playing")
-            .resizable(true)
-            .default_width(280.0)
-            .width_range(220.0..=420.0)
-            .frame(
-                egui::Frame::none()
-                    .fill(theme.bg_sidebar)
-                    .inner_margin(egui::Margin::symmetric(12.0, 8.0)),
-            )
-            .show(ctx, |ui| {
-                let seam = ui.max_rect();
-                ui.painter().line_segment(
-                    [seam.left_top(), seam.left_bottom()],
-                    egui::Stroke::new(1.0, theme.border),
-                );
-                ui::now_playing::render(
-                    ui,
-                    &theme,
-                    playlist_station,
-                    selected_now_playing,
-                    playlist,
-                    playlist_error.map(String::as_str),
-                    playlist_loading,
-                    &mut actions,
-                );
-            });
-
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::none()
-                    .fill(theme.bg_app)
-                    .inner_margin(egui::Margin::symmetric(12.0, 8.0)),
-            )
-            .show(ctx, |ui| {
-                actions.extend(ui::table::render(
-                    ui,
-                    &theme,
-                    &mut self.ui,
-                    &self.stations,
-                    self.stats.broken,
-                    &self.view_indices,
-                    self.selected_station,
-                    table_active_station,
-                    &live_stations,
-                ));
-            });
         }
 
         actions.extend(self.render_add_dialog(ctx, &theme));
@@ -7986,12 +8365,42 @@ impl Drop for VibeRadioApp {
             self.finalise_attempt(id, "ended", Some("app closed"));
         }
         self.player.stop_all();
+        if let (Some(db), Some((size, maximized))) = (&self.db, self.window_geometry) {
+            let value = format_window_size(size, maximized);
+            if let Err(e) = db.set_setting("window_size", &value) {
+                log::warn!("could not save the window size: {e}");
+            }
+        }
         if let Some(db) = &self.db {
             if let Err(e) = db.clear_heartbeat() {
                 log::warn!("could not clear the library heartbeat: {e}");
             }
         }
     }
+}
+
+/// `"1200x800"` or `"1200x800 max"`: the normal inner size and whether the
+/// window was maximised.
+fn format_window_size(size: egui::Vec2, maximized: bool) -> String {
+    let mut value = format!("{:.0}x{:.0}", size.x, size.y);
+    if maximized {
+        value.push_str(" max");
+    }
+    value
+}
+
+fn parse_window_size(value: &str) -> Option<(egui::Vec2, bool)> {
+    let mut parts = value.split_whitespace();
+    let (width, height) = parts.next()?.split_once('x')?;
+    let width: f32 = width.parse().ok()?;
+    let height: f32 = height.parse().ok()?;
+    let maximized = parts.next() == Some("max");
+    // Ignore nonsense from a broken monitor setup; the minimum size still
+    // applies through the viewport builder.
+    if !(200.0..=16384.0).contains(&width) || !(200.0..=16384.0).contains(&height) {
+        return None;
+    }
+    Some((egui::vec2(width, height), maximized))
 }
 
 /// Position after `delta` in a ring, or `None` when there is nothing to play.
@@ -8040,7 +8449,7 @@ fn normalized_song_title(title: &str) -> String {
         if !trimmed.ends_with(')') && !trimmed.ends_with(']') && !trimmed.ends_with('}') {
             break;
         }
-        let Some(open) = trimmed.rfind(|c| matches!(c, '(' | '[' | '{')) else {
+        let Some(open) = trimmed.rfind(['(', '[', '{']) else {
             break;
         };
         value = trimmed[..open].trim_end().to_string();
@@ -8097,6 +8506,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    #[test]
+    fn window_size_round_trips_and_rejects_nonsense() {
+        let value = format_window_size(egui::vec2(1280.0, 720.0), true);
+        assert_eq!(value, "1280x720 max");
+        assert_eq!(
+            parse_window_size(&value),
+            Some((egui::vec2(1280.0, 720.0), true))
+        );
+        assert_eq!(
+            parse_window_size("1000x700"),
+            Some((egui::vec2(1000.0, 700.0), false))
+        );
+        assert_eq!(parse_window_size("0x0"), None);
+        assert_eq!(parse_window_size("wide"), None);
     }
 
     #[test]
@@ -8351,6 +8776,52 @@ mod switch_tests {
     }
 
     #[test]
+    fn a_dead_watch_stream_is_stopped_and_replaced() {
+        let station = Uuid::new_v4();
+        let mut dead = snapshot(7);
+        dead.station_id = Some(station);
+        dead.record_only = true;
+        dead.watching = true;
+        dead.status = PlaybackStatus::Error;
+        let current = HashMap::from([(station, 7)]);
+        let plan = plan_watch_streams(&[station], &current, &[dead]);
+        assert_eq!(plan.stop, vec![7]);
+        assert!(plan.keep.is_empty());
+        assert_eq!(plan.start, vec![station]);
+    }
+
+    #[test]
+    fn a_live_watch_stream_is_kept_or_adopted() {
+        let station = Uuid::new_v4();
+        let mut live = snapshot(3);
+        live.station_id = Some(station);
+        live.record_only = true;
+        live.watching = true;
+        let plan = plan_watch_streams(&[station], &HashMap::new(), &[live.clone()]);
+        assert_eq!(plan.keep.get(&station), Some(&3));
+        assert!(plan.start.is_empty() && plan.stop.is_empty());
+
+        // An unwatched station's stream is dropped from the map but not
+        // stopped here; toggling watch off stops it explicitly.
+        let plan = plan_watch_streams(&[], &HashMap::from([(station, 3)]), &[live]);
+        assert!(plan.keep.is_empty() && plan.stop.is_empty() && plan.start.is_empty());
+    }
+
+    #[test]
+    fn a_manual_recording_stands_in_for_a_watch_stream() {
+        let station = Uuid::new_v4();
+        let mut recording = snapshot(4);
+        recording.station_id = Some(station);
+        recording.record_only = true;
+        let plan = plan_watch_streams(&[station], &HashMap::new(), &[recording.clone()]);
+        assert!(plan.start.is_empty());
+        // ...but not once that recording has died.
+        recording.status = PlaybackStatus::Error;
+        let plan = plan_watch_streams(&[station], &HashMap::new(), &[recording]);
+        assert_eq!(plan.start, vec![station]);
+    }
+
+    #[test]
     fn history_falls_back_for_stations_without_a_playlist() {
         fn row(station_id: Uuid, artist: &str, title: &str) -> crate::models::StationHistory {
             crate::models::StationHistory {
@@ -8375,8 +8846,14 @@ mod switch_tests {
         ];
         let playlist = merged_playlist(Some(station), &rows, None);
         assert_eq!(playlist.entries.len(), 2);
-        assert!(playlist.entries.iter().any(|entry| entry.artist == "Artist One"));
-        assert!(playlist.entries.iter().any(|entry| entry.artist == "Artist Two"));
+        assert!(playlist
+            .entries
+            .iter()
+            .any(|entry| entry.artist == "Artist One"));
+        assert!(playlist
+            .entries
+            .iter()
+            .any(|entry| entry.artist == "Artist Two"));
         assert!(merged_playlist(None, &rows, None).entries.is_empty());
     }
 
@@ -8481,9 +8958,19 @@ mod switch_tests {
     #[test]
     fn recording_quality_filter_checks_bitrate_and_codec() {
         assert!(recording_quality_allowed(Some(192), Some("MP3"), 0, "any"));
-        assert!(!recording_quality_allowed(Some(64), Some("MP3"), 128, "any"));
+        assert!(!recording_quality_allowed(
+            Some(64),
+            Some("MP3"),
+            128,
+            "any"
+        ));
         assert!(!recording_quality_allowed(None, Some("MP3"), 128, "any"));
-        assert!(recording_quality_allowed(Some(192), Some("MP3"), 128, "mp3"));
+        assert!(recording_quality_allowed(
+            Some(192),
+            Some("MP3"),
+            128,
+            "mp3"
+        ));
         assert!(!recording_quality_allowed(Some(192), Some("MP3"), 0, "aac"));
         assert!(recording_quality_allowed(Some(192), Some("AAC"), 0, "aac"));
         assert!(!recording_quality_allowed(Some(192), None, 0, "mp3"));

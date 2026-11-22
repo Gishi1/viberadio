@@ -21,6 +21,8 @@ pub const SIDEBAR_WIDTH: f32 = 200.0;
 pub const PLAYER_HEIGHT: f32 = 80.0;
 pub const TABLE_HEADER_HEIGHT: f32 = 28.0;
 pub const ROW_HEIGHT: f32 = 32.0;
+/// Rows PageUp/PageDown move the keyboard selection.
+pub const KEYBOARD_PAGE_ROWS: i64 = 10;
 pub const SIDEBAR_ITEM_HEIGHT: f32 = 32.0;
 
 /// One type scale for every panel.
@@ -64,7 +66,43 @@ pub enum ThemeMode {
     Light,
 }
 
+impl SortKey {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SortKey::Name => "name",
+            SortKey::Genre => "genre",
+            SortKey::Bitrate => "bitrate",
+            SortKey::Country => "country",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "name" => Some(SortKey::Name),
+            "genre" => Some(SortKey::Genre),
+            "bitrate" => Some(SortKey::Bitrate),
+            "country" => Some(SortKey::Country),
+            _ => None,
+        }
+    }
+}
+
 impl ThemeMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ThemeMode::Dark => "dark",
+            ThemeMode::Light => "light",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "dark" => Some(ThemeMode::Dark),
+            "light" => Some(ThemeMode::Light),
+            _ => None,
+        }
+    }
+
     pub fn toggled(self) -> Self {
         match self {
             ThemeMode::Dark => ThemeMode::Light,
@@ -102,6 +140,11 @@ pub struct UiState {
     pub show_broken: bool,
     /// Bitrate probe progress: done and total, while a probe is running.
     pub probe_progress: Option<(usize, usize)>,
+    /// Row index the station table should scroll into view on the next frame,
+    /// set when the keyboard moves the selection.
+    pub scroll_to_row: Option<usize>,
+    /// List every genre in the sidebar instead of the largest few.
+    pub show_all_genres: bool,
 }
 
 /// Catalog metadata and cover for the currently displayed song.
@@ -136,6 +179,8 @@ impl Default for UiState {
             selection_anchor: None,
             show_broken: false,
             probe_progress: None,
+            scroll_to_row: None,
+            show_all_genres: false,
         }
     }
 }
@@ -177,6 +222,8 @@ pub enum Action {
     StopStream(PlaybackId),
     ActivateStream(PlaybackId),
     SetVolume(f32),
+    /// Mute the audible stream, or restore the volume it had before muting.
+    ToggleMute,
     SetStreamVolume(PlaybackId, f32),
     OpenAddStation,
     ImportRadioNet,
@@ -266,10 +313,7 @@ pub(crate) fn primary_button(
 }
 
 /// A quiet action that still reads as a button.
-pub(crate) fn ghost_button(
-    text: impl Into<String>,
-    theme: &theme::Theme,
-) -> egui::Button<'static> {
+pub(crate) fn ghost_button(text: impl Into<String>, theme: &theme::Theme) -> egui::Button<'static> {
     egui::Button::new(egui::RichText::new(text.into()).color(theme.text_primary))
         .fill(egui::Color32::TRANSPARENT)
         .stroke(egui::Stroke::new(1.0, theme.border))

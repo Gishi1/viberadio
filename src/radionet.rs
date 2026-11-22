@@ -17,7 +17,7 @@ const LOCAL_URL: &str = "https://prod.radio-api.net/stations/local";
 /// The genre index is server-rendered HTML; each `/genre/<slug>` link is a
 /// genre the API can search for.
 const GENRE_INDEX_URL: &str = "https://www.radio.net/genre";
-const USER_AGENT: &str = "VibeRadio/0.1";
+const USER_AGENT: &str = crate::USER_AGENT;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// Bump when the sweep below changes materially, so libraries seeded by an
 /// older sweep import the new stations once.

@@ -218,7 +218,12 @@ impl Iterator for OpusStreamDecoder {
                     self.samples.truncate(frames * usize::from(self.channels));
                     self.index = 0;
                 }
-                Err(_) => continue,
+                Err(_) => {
+                    // The buffer was already resized for this packet; leaving
+                    // it would play out a burst of zeros instead of skipping.
+                    self.samples.clear();
+                    self.index = 0;
+                }
             }
         }
     }

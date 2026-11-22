@@ -12,8 +12,10 @@ use chrono::{DateTime, Local, TimeZone, Utc};
 use serde::Deserialize;
 
 const DETAILS_URL: &str = "https://prod.radio-api.net/stations/details";
-const USER_AGENT: &str =
-    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) VibeRadio/0.1";
+const USER_AGENT: &str = concat!(
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) VibeRadio/",
+    env!("CARGO_PKG_VERSION")
+);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_ENTRIES: usize = 100;
 
@@ -38,7 +40,11 @@ pub fn parse_time(text: &str) -> Option<DateTime<Utc>> {
     if let Ok(time) = DateTime::parse_from_rfc3339(text) {
         return Some(time.with_timezone(&Utc));
     }
-    for format in ["%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%dT%H:%M:%S%.f%z"] {
+    for format in [
+        "%Y-%m-%dT%H:%M:%S%z",
+        "%Y-%m-%dT%H:%M:%S%.f%z",
+        "%Y-%m-%d %H:%M:%S %z",
+    ] {
         if let Ok(time) = DateTime::parse_from_str(text, format) {
             return Some(time.with_timezone(&Utc));
         }
@@ -660,12 +666,11 @@ fn radioking_target(url: &url::Url) -> Option<RadioKingTarget> {
             .first()
             .map(|slug| RadioKingTarget::Slug(slug.to_string()));
     }
-    if host == "radioking.com" || host == "www.radioking.com" {
-        if segments.first() == Some(&"play") {
-            return segments
-                .get(1)
-                .map(|slug| RadioKingTarget::Slug(slug.to_string()));
-        }
+    if (host == "radioking.com" || host == "www.radioking.com") && segments.first() == Some(&"play")
+    {
+        return segments
+            .get(1)
+            .map(|slug| RadioKingTarget::Slug(slug.to_string()));
     }
     None
 }
@@ -899,6 +904,13 @@ async fn get(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn parses_provider_times_with_a_spaced_offset() {
+        let parsed = parse_time("2026-11-10 06:52:13 +0100").unwrap();
+        assert_eq!(parsed.to_rfc3339(), "2026-11-10T05:52:13+00:00");
+    }
+
     use super::*;
 
     #[test]
@@ -963,7 +975,10 @@ mod tests {
     #[test]
     fn derives_zenofm_mount() {
         let cases = [
-            ("https://stream.zeno.fm/650r0dwas9zvv", Some("650r0dwas9zvv")),
+            (
+                "https://stream.zeno.fm/650r0dwas9zvv",
+                Some("650r0dwas9zvv"),
+            ),
             ("https://stream-176.zeno.fm/abc?zt=1", Some("abc")),
             ("https://example.com/abc", None),
         ];
@@ -1050,7 +1065,10 @@ mod tests {
     fn parses_provider_timestamps() {
         let rfc = parse_time("2026-11-10T00:21:18-08:00").expect("rfc3339");
         assert_eq!(rfc.to_rfc3339(), "2026-11-10T08:21:18+00:00");
-        assert_eq!(parse_time("1762762878").expect("unix").timestamp(), 1762762878);
+        assert_eq!(
+            parse_time("1762762878").expect("unix").timestamp(),
+            1762762878
+        );
         assert!(parse_time("12:21 am").is_some());
         assert!(parse_time("2026-11-10T10:26:28+0000").is_some());
         assert!(parse_time("not a time").is_none());

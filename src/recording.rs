@@ -277,6 +277,9 @@ pub struct Recording {
     /// `finish_async` hands the worker join to a separate thread; `Drop` must
     /// not join it a second time.
     detached: bool,
+    /// The station's custom tag format, so every caller splits ICY titles the
+    /// same way and the writer never sees two labels for one song.
+    tag_format: Option<String>,
 }
 
 impl Recording {
@@ -286,6 +289,7 @@ impl Recording {
         started: DateTime<Local>,
     ) -> io::Result<Self> {
         fs::create_dir_all(&config.dir)?;
+        let tag_format = config.tag_format.clone();
         let queue = Arc::new(SharedQueue::new());
         let summary = Arc::new(Mutex::new(RecordedSummary::default()));
         let completed = Arc::new(Mutex::new(Vec::new()));
@@ -353,7 +357,18 @@ impl Recording {
             current_path,
             handle: Some(handle),
             detached: false,
+            tag_format,
         })
+    }
+
+    /// Split a raw ICY title with this recording's tag format, falling back
+    /// to the default `Artist - Song` detection.
+    pub fn split_title(&self, raw: &str) -> metadata::TrackTag {
+        let format = self
+            .tag_format
+            .as_deref()
+            .unwrap_or_else(|| metadata::default_tag_format(raw));
+        metadata::split_title(raw, format)
     }
 
     /// Whether the writer has stopped. A one-shot capture stops itself after
@@ -539,6 +554,14 @@ impl Writer {
         // An empty metadata event must not end the discard window after a
         // scheduled boundary; only a real title starts the next file.
         if artist.is_none() && title.is_none() {
+            return Ok(());
+        }
+        // A station ident in the middle of a song is not a new track; keep
+        // writing the current file so the song is not cut in two.
+        if self.config.mode == RecordingMode::SplitPerTrack
+            && metadata::is_station_ident(artist, title, &self.station)
+        {
+            log::debug!("ignoring station ident {:?} on {}", title, self.station);
             return Ok(());
         }
         self.discard_until_title = false;
@@ -750,7 +773,7 @@ impl Writer {
             self.config.tag_format.as_deref(),
         )
         .iter()
-        .any(|entry| entry.action.eq_ignore_ascii_case("record"))
+        .any(|entry| entry.records())
     }
 
     fn gap(&mut self, _bytes: u64) {
@@ -895,12 +918,35 @@ pub fn render_name(template: &str, station: &str, track: &str, started: DateTime
         Some((artist, title)) => (artist, title),
         None => ("", track),
     };
-    let mut name = template
+    let date = started.format("%Y-%m-%d").to_string();
+    let time = started.format("%H-%M-%S").to_string();
+    // A continuous recording, or a split file before the first title, has no
+    // track. Name it by its start time unless the template already does, so
+    // the default `{station} - {artist} - {title}` does not produce
+    // "Station -  -.mp3", "Station -  - (2).mp3", ...
+    let untitled = format!("{date} {time}");
+    let title = if track.trim().is_empty()
+        && !template.contains("{date}")
+        && !template.contains("{time}")
+    {
+        untitled.as_str()
+    } else {
+        title
+    };
+    let name = template
         .replace("{station}", station)
         .replace("{artist}", artist)
         .replace("{title}", title)
-        .replace("{date}", &started.format("%Y-%m-%d").to_string())
-        .replace("{time}", &started.format("%H-%M-%S").to_string());
+        .replace("{date}", &date)
+        .replace("{time}", &time);
+    // Drop the separators around fields that rendered empty, e.g. a title
+    // without an artist: "Station -  - Song" becomes "Station - Song".
+    let mut name = name
+        .split(" - ")
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" - ");
     if name.trim().is_empty() {
         name = "recording".to_string();
     }
@@ -965,8 +1011,8 @@ pub(crate) fn sanitize(value: &str) -> String {
 }
 
 /// Split a continuous raw recording into per-track files using its JSONL log.
-/// Offsets are byte positions in the recording; the final segment runs to EOF.
-#[allow(dead_code)] // UI wiring is the next M5b task
+/// Offsets are byte positions in the recording where each track starts; the
+/// final segment runs to EOF.
 pub fn split_continuous_recording(
     audio_path: &Path,
     log_path: &Path,
@@ -1032,13 +1078,21 @@ pub fn split_continuous_recording(
         .unwrap_or("bin");
     let mut audio = File::open(audio_path)?;
     let mut written = Vec::new();
-    let mut start = 0u64;
+    // Each logged offset is where that title's track *starts*: the writer logs
+    // the byte count at the moment the title arrives. A track runs to the next
+    // title's offset, and the last one to EOF. The first track also owns any
+    // audio before its title, because ICY sends the current song's title only
+    // after the first metadata interval.
     for (index, entry) in entries.iter().enumerate() {
-        let end = if index + 1 == entries.len() {
-            length
+        let start = if index == 0 {
+            0
         } else {
             entry.offset.min(length)
         };
+        let end = entries
+            .get(index + 1)
+            .map(|next| next.offset.min(length))
+            .unwrap_or(length);
         if end > start {
             let label = match (entry.artist.as_deref(), entry.title.as_deref()) {
                 (Some(artist), Some(title)) => format!("{artist} - {title}"),
@@ -1065,13 +1119,10 @@ pub fn split_continuous_recording(
             out.sync_all()?;
             written.push(path);
         }
-        start = end;
     }
-    // The final logged track owns everything after its offset to EOF.
     Ok(written)
 }
 
-#[allow(dead_code)]
 fn unique_path(dir: &Path, base: &str, extension: &str) -> PathBuf {
     let mut path = dir.join(format!("{base}.{extension}"));
     let mut counter = 2;
@@ -1120,6 +1171,30 @@ mod tests {
         assert_eq!(
             fs::read(dir.join("Artist Two - Song Two.bin")).unwrap(),
             b"third"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_station_ident_mid_song_does_not_split_the_file() {
+        let dir = temp_dir("ident");
+        let mut config = RecordingConfig::new(&dir);
+        config.template = "{artist} - {title}".to_string();
+        config.mode = RecordingMode::SplitPerTrack;
+        config.extension = "bin".to_string();
+        let recording =
+            Recording::start(config, "40.200 Radio Villa".to_string(), Local::now()).unwrap();
+        recording.set_track(Some("Blasterjaxx"), Some("Born loud"));
+        recording.write(b"verse");
+        recording.set_track(None, Some("40.200 Radio Villa A"));
+        recording.write(b"ident");
+        recording.set_track(Some("Blasterjaxx"), Some("Born loud"));
+        recording.write(b"chorus");
+        let summary = recording.finish();
+        assert_eq!(summary.files, 1);
+        assert_eq!(
+            fs::read(dir.join("Blasterjaxx - Born loud.bin")).unwrap(),
+            b"verseidentchorus"
         );
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1231,10 +1306,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(completed.len(), 1);
-        assert_eq!(
-            completed[0].path,
-            dir.join("Artist One - Song One.bin")
-        );
+        assert_eq!(completed[0].path, dir.join("Artist One - Song One.bin"));
         assert!(!completed[0].unverified);
         assert!(recording.take_completed().is_empty());
 
@@ -1618,10 +1690,12 @@ mod tests {
         let audio = dir.join("cont.bin");
         fs::write(&audio, b"AAAABBBBCCCC").unwrap();
         let log = dir.join("cont.jsonl");
+        // Offsets are where each title arrived, i.e. where its track starts.
         fs::write(
             &log,
-            "{\"offset\":4,\"artist\":\"Artist One\",\"title\":\"Song One\",\"station\":\"Log FM\",\"at\":\"2026-11-08T12:00:00Z\"}\n\
-             {\"offset\":8,\"artist\":\"Artist Two\",\"title\":\"Song Two\",\"station\":\"Log FM\",\"at\":\"2026-11-08T12:01:00Z\"}\n\
+            "{\"offset\":0,\"artist\":\"Artist One\",\"title\":\"Song One\",\"station\":\"Log FM\",\"at\":\"2026-11-08T12:00:00Z\"}\n\
+             {\"offset\":4,\"artist\":\"Artist Two\",\"title\":\"Song Two\",\"station\":\"Log FM\",\"at\":\"2026-11-08T12:01:00Z\"}\n\
+             {\"offset\":8,\"artist\":\"Artist Three\",\"title\":\"Song Three\",\"station\":\"Log FM\",\"at\":\"2026-11-08T12:02:00Z\"}\n\
              {truncated\n",
         )
         .unwrap();
@@ -1629,16 +1703,85 @@ mod tests {
         let files =
             split_continuous_recording(&audio, &log, &out, "Split FM", "{station} - {title}")
                 .unwrap();
-        assert_eq!(files.len(), 2);
+        assert_eq!(files.len(), 3);
         assert_eq!(
             fs::read(out.join("Log FM - Song One.bin")).unwrap(),
             b"AAAA"
         );
         assert_eq!(
             fs::read(out.join("Log FM - Song Two.bin")).unwrap(),
-            b"BBBBCCCC"
+            b"BBBB"
+        );
+        assert_eq!(
+            fs::read(out.join("Log FM - Song Three.bin")).unwrap(),
+            b"CCCC"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audio_before_the_first_title_belongs_to_the_first_track() {
+        let dir = temp_dir("split-preroll");
+        fs::create_dir_all(&dir).unwrap();
+        let audio = dir.join("cont.bin");
+        fs::write(&audio, b"xxAAAABBBB").unwrap();
+        let log = dir.join("cont.jsonl");
+        fs::write(
+            &log,
+            "{\"offset\":2,\"title\":\"First\"}\n{\"offset\":6,\"title\":\"Second\"}\n",
+        )
+        .unwrap();
+        let out = dir.join("tracks");
+        let files = split_continuous_recording(&audio, &log, &out, "FM", "{title}").unwrap();
+        assert_eq!(files.len(), 2);
+        assert_eq!(fs::read(out.join("First.bin")).unwrap(), b"xxAAAA");
+        assert_eq!(fs::read(out.join("Second.bin")).unwrap(), b"BBBB");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_recording_splits_titles_with_its_station_format() {
+        let dir = temp_dir("tag-format");
+        let mut config = RecordingConfig::new(&dir);
+        config.tag_format = Some("<Song> - <Artist>".to_string());
+        let recording = Recording::start(config, "FM".into(), Local::now()).unwrap();
+        let tag = recording.split_title("Song Name - Jay-Z");
+        assert_eq!(tag.artist.as_deref(), Some("Jay-Z"));
+        assert_eq!(tag.title.as_deref(), Some("Song Name"));
+        recording.finish();
+
+        let default =
+            Recording::start(RecordingConfig::new(&dir), "FM".into(), Local::now()).unwrap();
+        let tag = default.split_title("Jay-Z - Song Name");
+        assert_eq!(tag.artist.as_deref(), Some("Jay-Z"));
+        default.finish();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_fields_do_not_leave_dangling_separators() {
+        use chrono::TimeZone;
+        let started = Local.with_ymd_and_hms(2026, 11, 21, 9, 5, 7).unwrap();
+        let template = "{station} - {artist} - {title}";
+        // No track at all (continuous mode): named by the start time.
+        assert_eq!(
+            render_name(template, "Radio X", "", started),
+            "Radio X - 2026-11-21 09-05-07"
+        );
+        // A title without an artist.
+        assert_eq!(
+            render_name(template, "Radio X", "Jingle", started),
+            "Radio X - Jingle"
+        );
+        // A template that already carries the time is left alone.
+        assert_eq!(
+            render_name("{station} {date} {time} {title}", "Radio X", "", started),
+            "Radio X 2026-11-21 09-05-07"
+        );
+        assert_eq!(
+            render_name(template, "Radio X", "Artist - Song", started),
+            "Radio X - Artist - Song"
+        );
     }
 
     #[test]

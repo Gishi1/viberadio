@@ -64,7 +64,10 @@ impl RotatingFile {
 
     fn rotate(&mut self) -> io::Result<()> {
         let _ = std::fs::rename(&self.path, self.path.with_extension("log.1"));
-        self.file = OpenOptions::new().create(true).append(true).open(&self.path)?;
+        self.file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)?;
         self.written = 0;
         Ok(())
     }
@@ -121,11 +124,7 @@ fn write_crash(path: &Path, info: &std::panic::PanicHookInfo<'_>) -> io::Result<
         .name()
         .unwrap_or("unnamed")
         .to_string();
-    writeln!(
-        file,
-        "{}",
-        crash_line(&thread, &location, &payload(info))
-    )?;
+    writeln!(file, "{}", crash_line(&thread, &location, &payload(info)))?;
     let backtrace_enabled = std::env::var_os("RUST_BACKTRACE")
         .map(|value| value != std::ffi::OsStr::new("0"))
         .unwrap_or(false);
@@ -186,12 +185,7 @@ mod tests {
         let path = temp_path("crash-append");
         let mut file = RotatingFile::open(path.clone()).unwrap();
         writeln!(file, "first").unwrap();
-        writeln!(
-            file,
-            "{}",
-            crash_line("main", "src/main.rs:1:1", "second")
-        )
-        .unwrap();
+        writeln!(file, "{}", crash_line("main", "src/main.rs:1:1", "second")).unwrap();
         drop(file);
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.starts_with("first\n"));

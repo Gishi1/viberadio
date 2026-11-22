@@ -150,6 +150,52 @@ pub fn default_tag_format(raw: &str) -> &'static str {
 /// `(artist, song)`; either side may be empty. Matching is case-insensitive and
 /// substring-based.
 #[allow(dead_code)]
+/// Whether a stream title is only the station identifying itself, such as
+/// "40.200 Radio Villa A" on "40.200 Radio Villa". Some stations send these
+/// in the middle of a song; treating them as a track change would split the
+/// recording and restart the song's file when its title comes back.
+///
+/// Deliberately narrow: the title must have no artist (or the station as the
+/// artist), contain the whole station name, and add at most a short suffix.
+pub fn is_station_ident(artist: Option<&str>, title: Option<&str>, station: &str) -> bool {
+    fn squash(value: &str) -> String {
+        value
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect()
+    }
+    let station = squash(station);
+    if station.chars().count() < 4 {
+        return false;
+    }
+    let is_ident = |value: &str| {
+        let value = squash(value);
+        value.contains(&station) && value.chars().count() <= station.chars().count() + 8
+    };
+    match (
+        artist.map(str::trim).filter(|a| !a.is_empty()),
+        title.map(str::trim).filter(|t| !t.is_empty()),
+    ) {
+        (None, Some(title)) => is_ident(title),
+        (Some(artist), None) => is_ident(artist),
+        // "1HITS - NUMBER ONE" on 1HITS: the station is the artist.
+        (Some(artist), Some(title)) => {
+            squash(artist) == station || (is_ident(artist) && is_ident(title))
+        }
+        (None, None) => false,
+    }
+}
+
+/// [`is_station_ident`] for a raw ICY title, split with the default format.
+pub fn raw_is_station_ident(raw: &str, station: &str) -> bool {
+    let tag = split_title(raw, default_tag_format(raw));
+    if tag.artist.is_none() && tag.title.is_none() {
+        return is_station_ident(None, Some(raw), station);
+    }
+    is_station_ident(tag.artist.as_deref(), tag.title.as_deref(), station)
+}
+
 pub fn title_is_ignored(entries: &[(Option<String>, Option<String>)], raw: &str) -> bool {
     title_is_ignored_with_format(entries, raw, None)
 }
@@ -234,6 +280,35 @@ pub struct WishEntry {
     pub compare: CompareMode,
 }
 
+impl WishEntry {
+    /// Whether a match should start a recording: `record` and
+    /// `record+activate` both do; `activate` only tunes in.
+    pub fn records(&self) -> bool {
+        action_records(&self.action)
+    }
+
+    /// Whether a match should tune the station in.
+    pub fn activates(&self) -> bool {
+        action_activates(&self.action)
+    }
+}
+
+/// Whether a stored wish action records. Accepts the legacy spellings.
+pub fn action_records(action: &str) -> bool {
+    matches!(
+        action.trim().to_ascii_lowercase().as_str(),
+        "record" | "record+activate" | "record_activate"
+    )
+}
+
+/// Whether a stored wish action tunes the station in.
+pub fn action_activates(action: &str) -> bool {
+    matches!(
+        action.trim().to_ascii_lowercase().as_str(),
+        "activate" | "play" | "record+activate" | "record_activate"
+    )
+}
+
 /// Return every wish-list entry matching a raw title. All non-empty fields in an
 /// entry must match; an entry with neither field never matches.
 #[allow(dead_code)]
@@ -281,11 +356,8 @@ pub fn wish_matches_with_format<'a>(
                         .starts_with(&needle.to_ascii_lowercase()),
                 }
             };
-            artist.map_or(true, |needle| {
-                field_matches(parsed.artist.as_deref(), needle)
-            }) && song.map_or(true, |needle| {
-                field_matches(parsed.title.as_deref(), needle)
-            })
+            artist.is_none_or(|needle| field_matches(parsed.artist.as_deref(), needle))
+                && song.is_none_or(|needle| field_matches(parsed.title.as_deref(), needle))
         })
         .collect()
 }
@@ -303,7 +375,6 @@ pub fn label(artist: Option<&str>, title: Option<&str>) -> String {
 /// Split a raw title with a format such as `<Artist> - <Song->`. Literal text
 /// around the placeholders is used as the separator. Unknown formats fall back
 /// to the whole raw string in `title`.
-#[allow(dead_code)] // used by the M4 tag-format UI
 pub fn split_title(raw: &str, format: &str) -> TrackTag {
     let artist_at = format.find("<Artist>");
     let song_at = format
@@ -312,8 +383,8 @@ pub fn split_title(raw: &str, format: &str) -> TrackTag {
         .or_else(|| format.find("<Title>"));
     match (artist_at, song_at) {
         (Some(a), Some(s)) if s > a => {
-            let separator = format[a + "<Artist>".len()..s].trim();
-            let (artist, title) = split_once(raw, separator);
+            let separator = &format[a + "<Artist>".len()..s];
+            let (artist, title) = split_on_separator(raw, separator);
             TrackTag {
                 artist: non_empty(artist),
                 title: non_empty(title),
@@ -327,8 +398,8 @@ pub fn split_title(raw: &str, format: &str) -> TrackTag {
             } else {
                 "<Song>".len()
             };
-            let separator = format[s + placeholder_len..a].trim();
-            let (title, artist) = split_once(raw, separator);
+            let separator = &format[s + placeholder_len..a];
+            let (title, artist) = split_on_separator(raw, separator);
             TrackTag {
                 artist: non_empty(artist),
                 title: non_empty(title),
@@ -364,7 +435,7 @@ pub fn inner_pair(title: &str) -> Option<(String, String)> {
     let mut best: Option<(usize, &str)> = None;
     for separator in [" - ", " – ", " — "] {
         if let Some(at) = title.find(separator) {
-            if best.map_or(true, |(best_at, _)| at < best_at) {
+            if best.is_none_or(|(best_at, _)| at < best_at) {
                 best = Some((at, separator));
             }
         }
@@ -426,7 +497,23 @@ fn collapse_spaces(value: &str) -> String {
     value.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-#[allow(dead_code)]
+/// Split on a format's separator. The separator is tried with the spacing the
+/// format gives it first, so `<Artist> - <Song>` splits "Jay-Z - Song" at
+/// " - " rather than inside "Jay-Z". The bare separator is only a fallback
+/// for titles written without the spaces, such as "Artist-Song".
+fn split_on_separator<'a>(raw: &'a str, separator: &str) -> (&'a str, &'a str) {
+    let trimmed = separator.trim();
+    if trimmed.is_empty() {
+        return (raw, "");
+    }
+    if separator != trimmed {
+        if let Some(parts) = raw.split_once(separator) {
+            return parts;
+        }
+    }
+    split_once(raw, trimmed)
+}
+
 fn split_once<'a>(raw: &'a str, separator: &str) -> (&'a str, &'a str) {
     if separator.is_empty() {
         return (raw, "");
@@ -449,6 +536,35 @@ fn non_empty(value: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn station_idents_are_recognised_narrowly() {
+        let station = "40.200 Radio Villa";
+        assert!(is_station_ident(
+            None,
+            Some("40.200 Radio Villa A"),
+            station
+        ));
+        assert!(is_station_ident(None, Some("40.200 RADIO VILLA"), station));
+        assert!(raw_is_station_ident("40.200 Radio Villa A", station));
+        assert!(raw_is_station_ident(" - 40.200 Radio Villa", station));
+        assert!(!is_station_ident(
+            Some("Blasterjaxx"),
+            Some("Born loud"),
+            station
+        ));
+        assert!(!raw_is_station_ident("Blasterjaxx - Born loud", station));
+        // A real song that merely mentions the station is still a song.
+        assert!(!is_station_ident(
+            None,
+            Some("40.200 Radio Villa summer mix with special guests"),
+            station
+        ));
+        assert!(raw_is_station_ident("1HITS - NUMBER ONE", "1HITS"));
+        assert!(!raw_is_station_ident("1HITS - NUMBER ONE", "Kiss FM"));
+        // Very short station names never match.
+        assert!(!is_station_ident(None, Some("FM"), "FM"));
+    }
+
     use super::*;
 
     fn pad_metadata(text: &str) -> Vec<u8> {
@@ -680,6 +796,63 @@ mod tests {
                 artist: None,
                 title: Some("Plain".into())
             }
+        );
+    }
+
+    #[test]
+    fn hyphenated_artists_split_at_the_spaced_separator() {
+        for (raw, artist, song) in [
+            (
+                "Jay-Z - Empire State of Mind",
+                "Jay-Z",
+                "Empire State of Mind",
+            ),
+            ("a-ha - Take On Me", "a-ha", "Take On Me"),
+            (
+                "Blink-182 - All the Small Things",
+                "Blink-182",
+                "All the Small Things",
+            ),
+        ] {
+            assert_eq!(
+                split_title(raw, "<Artist> - <Song->"),
+                TrackTag {
+                    artist: Some(artist.into()),
+                    title: Some(song.into())
+                },
+                "{raw}"
+            );
+        }
+        // A word separator must not split inside a word.
+        assert_eq!(
+            split_title("Bobby Brown by Bobby", "<Song> by <Artist>"),
+            TrackTag {
+                artist: Some("Bobby".into()),
+                title: Some("Bobby Brown".into())
+            }
+        );
+        // Titles written without the spaces still split on the bare separator.
+        assert_eq!(
+            split_title("Artist-Song", "<Artist> - <Song>"),
+            TrackTag {
+                artist: Some("Artist".into()),
+                title: Some("Song".into())
+            }
+        );
+    }
+
+    #[test]
+    fn hyphenated_artist_wishes_match() {
+        let wishes = vec![WishEntry {
+            id: 1,
+            artist: Some("Jay-Z".into()),
+            song_title: None,
+            action: "record".into(),
+            compare: CompareMode::Exact,
+        }];
+        assert_eq!(
+            wish_matches(&wishes, "Jay-Z - Empire State of Mind").len(),
+            1
         );
     }
 

@@ -17,7 +17,10 @@ pub fn free_bytes(path: &Path) -> Option<u64> {
         return None;
     }
     let stats = unsafe { stats.assume_init() };
-    Some((stats.f_frsize as u64).saturating_mul(stats.f_bavail as u64))
+    // The field types differ by platform (`f_bavail` is `u32` on macOS), so
+    // widen with `From` rather than a cast that is a no-op on Linux.
+    #[allow(clippy::useless_conversion)]
+    Some(u64::from(stats.f_frsize).saturating_mul(u64::from(stats.f_bavail)))
 }
 
 #[cfg(not(unix))]

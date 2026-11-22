@@ -10,8 +10,11 @@ the application and works offline.
   the community directory's most-clicked stations.
 - Double-click a station to play it. The player bar shows the current title,
   station, status, bitrate, transport and volume.
-- Space starts or stops playback. The left and right arrows change the volume.
-  "/" focuses the search field.
+- Space starts or stops playback. The left and right arrows change the volume;
+  M mutes and unmutes. Up/Down move through the station list and Enter plays
+  the selected station. "/" focuses the search field.
+- Click the speaker in the player bar to mute; scroll over a volume slider to
+  adjust it in 5% steps.
 - F11 opens the fullscreen display view for a media centre or TV. Esc leaves it.
 - "Station info" (right panel, station context menu, or the display view) shows
   genre, country, codec, bitrate, website and stream URL, with an Open website
@@ -20,6 +23,11 @@ the application and works offline.
 ## Library
 
 - Filters: All, Favourites, Recently played and each genre with a count.
+  Genres are listed largest first; "Show all genres" lists the rest.
+  Decorated spellings such as "#90s" are grouped with "90s".
+- Sorting ignores leading punctuation in station names, and stations missing
+  the sorted value (no bitrate, genre or country) are listed last.
+- The theme, sort order and window size are remembered between runs.
 - Search matches name, URL, genre, country, state, city and tags as you type.
 - Right-click a station for Play, Station info, Schedule and favourite.
 - "Export M3U" writes the library as a playlist; "Import M3U" adds one back.
@@ -88,7 +96,12 @@ the application and works offline.
 | Key             | Action                         |
 | --------------- | ------------------------------ |
 | Space           | Play or stop                   |
+| Up / Down       | Select previous / next station |
+| PgUp / PgDn     | Move the selection ten rows    |
+| Home / End      | First / last station           |
+| Enter           | Play the selected station      |
 | Left / Right    | Volume down / up               |
+| M or 0          | Mute / unmute                  |
 | Ctrl+Left/Right | Previous / next stream         |
 | /               | Focus search                   |
 | Esc             | Exit display or close dialogs  |

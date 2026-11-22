@@ -304,13 +304,15 @@ impl DbManager {
             self.add_column_if_missing("stations", "watched", "INTEGER NOT NULL DEFAULT 0")?;
         }
 
-        if version > SCHEMA_VERSION {
-            log::warn!(
+        match version.cmp(&SCHEMA_VERSION) {
+            std::cmp::Ordering::Greater => log::warn!(
                 "database schema version {version} is newer than this build's {SCHEMA_VERSION}; \
                  leaving it untouched"
-            );
-        } else if version < SCHEMA_VERSION {
-            self.set_setting("schema_version", &SCHEMA_VERSION.to_string())?;
+            ),
+            std::cmp::Ordering::Less => {
+                self.set_setting("schema_version", &SCHEMA_VERSION.to_string())?;
+            }
+            std::cmp::Ordering::Equal => {}
         }
         Ok(())
     }
@@ -454,7 +456,8 @@ impl DbManager {
     }
 
     /// A successful play clears the failure count and the hidden flag.
-    pub fn clear_station_failure(&self, id: Uuid) -> Result<()> {        self.conn.execute(
+    pub fn clear_station_failure(&self, id: Uuid) -> Result<()> {
+        self.conn.execute(
             "UPDATE stations
              SET failure_count = 0, broken = 0, broken_at = NULL
              WHERE id = ?1",
@@ -773,10 +776,11 @@ impl DbManager {
             let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
                 continue;
             };
-            if name.starts_with("viberadio-backup-") && name.ends_with(".db") {
-                if best.as_ref().map(|current| path > *current).unwrap_or(true) {
-                    best = Some(path);
-                }
+            if name.starts_with("viberadio-backup-")
+                && name.ends_with(".db")
+                && best.as_ref().is_none_or(|current| path > *current)
+            {
+                best = Some(path);
             }
         }
         best
@@ -1300,9 +1304,8 @@ impl DbManager {
             return Ok(0);
         }
         let cutoff = (chrono::Utc::now() - chrono::Duration::days(i64::from(days))).to_rfc3339();
-        Ok(self
-            .conn
-            .execute("DELETE FROM history WHERE played_at < ?1", [cutoff])?)
+        self.conn
+            .execute("DELETE FROM history WHERE played_at < ?1", [cutoff])
     }
 
     fn load_history_limit(&self, limit: Option<usize>) -> Result<Vec<StationHistory>> {
@@ -1566,7 +1569,8 @@ impl DbManager {
                     self.backfill_source_id(&url, source_id).map_err(io_error)?;
                 }
                 if seed.bitrate.is_some() {
-                    self.backfill_bitrate(&url, seed.bitrate).map_err(io_error)?;
+                    self.backfill_bitrate(&url, seed.bitrate)
+                        .map_err(io_error)?;
                 }
                 continue;
             }
@@ -1950,7 +1954,9 @@ fn station_from_row(row: &rusqlite::Row<'_>) -> Result<Station> {
         website: row.get(9)?,
         city: row.get(10)?,
         tags: row.get(11)?,
-        bitrate: bitrate.and_then(|b| u32::try_from(b).ok()),
+        bitrate: bitrate
+            .and_then(|b| u32::try_from(b).ok())
+            .and_then(crate::bitrate::normalize_kbps),
         codec: row.get(13)?,
         stream_type: row.get(14)?,
         is_favorite: row.get::<_, Option<i64>>(15)?.unwrap_or(0) != 0,
@@ -1987,7 +1993,9 @@ fn stream_from_row(row: &rusqlite::Row<'_>) -> Result<Stream> {
         url: row.get(2)?,
         listen_url: row.get(3)?,
         label: row.get(4)?,
-        bitrate: bitrate.and_then(|b| u32::try_from(b).ok()),
+        bitrate: bitrate
+            .and_then(|b| u32::try_from(b).ok())
+            .and_then(crate::bitrate::normalize_kbps),
         metadata: row.get::<_, Option<i64>>(6)?.unwrap_or(0) != 0,
         stream_type: row.get(7)?,
         is_current: row.get::<_, Option<i64>>(8)?.unwrap_or(0) != 0,

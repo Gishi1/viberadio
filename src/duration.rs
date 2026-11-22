@@ -72,6 +72,7 @@ pub fn lookup(artist: &str, title: &str) -> Result<LookupResult, String> {
         .map_err(|e| format!("cannot start the duration client: {e}"))?;
     runtime.block_on(async {
         let client = reqwest::Client::builder()
+            .user_agent(crate::USER_AGENT)
             .timeout(REQUEST_TIMEOUT)
             .build()
             .map_err(|e| e.to_string())?;
@@ -301,7 +302,9 @@ mod tests {
         let json = r#"{"resultCount":1,"results":[
             {"artistName":"Queen","trackName":"Bohemian Rhapsody","trackTimeMillis":5000}
         ]}"#;
-        assert!(parse_search(json, "Queen", "Bohemian Rhapsody").strict.is_none());
+        assert!(parse_search(json, "Queen", "Bohemian Rhapsody")
+            .strict
+            .is_none());
     }
 
     #[test]

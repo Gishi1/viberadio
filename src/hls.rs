@@ -73,7 +73,10 @@ pub fn master_variant(body: &[u8], base: &str) -> Result<Option<String>, String>
         }
         if let Some(bandwidth) = pending.take() {
             let url = resolve(base, line)?;
-            if best.as_ref().is_none_or(|(current, _)| bandwidth > *current) {
+            if best
+                .as_ref()
+                .is_none_or(|(current, _)| bandwidth > *current)
+            {
                 best = Some((bandwidth, url));
             }
         }
@@ -194,14 +197,14 @@ mod tests {
 
     #[test]
     fn plain_m3u_is_not_hls() {
-        assert!(!is_hls(b"#EXTM3U\n#EXTINF:-1,Station\nhttps://radio.example/stream\n"));
+        assert!(!is_hls(
+            b"#EXTM3U\n#EXTINF:-1,Station\nhttps://radio.example/stream\n"
+        ));
     }
 
     #[test]
     fn hls_tags_are_detected() {
-        assert!(is_hls(
-            b"#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:4,\nseg.aac\n"
-        ));
+        assert!(is_hls(b"#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:4,\nseg.aac\n"));
     }
 
     #[test]

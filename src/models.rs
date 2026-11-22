@@ -229,3 +229,53 @@ impl Default for AppSettings {
         }
     }
 }
+
+/// The display form of a directory genre: surrounding quotes, hashes and other
+/// punctuation are dropped (`"#90s"` → `90s`, `### top 40 club ###` →
+/// `top 40 club`), and a value with no letters or digits is no genre at all.
+pub fn clean_genre(raw: Option<&str>) -> Option<&str> {
+    let trimmed = raw?.trim_matches(|c: char| !c.is_alphanumeric());
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+/// The key a station name sorts by: lowercased, with leading punctuation such
+/// as `#`, `!` or quotes ignored so "#1 Hits" files under "1", not before "A".
+pub fn sort_name(name: &str) -> String {
+    let trimmed = name.trim_start_matches(|c: char| !c.is_alphanumeric());
+    if trimmed.is_empty() {
+        name.to_lowercase()
+    } else {
+        trimmed.to_lowercase()
+    }
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::*;
+
+    #[test]
+    fn genres_lose_decoration_and_noise() {
+        assert_eq!(clean_genre(Some("#90s")), Some("90s"));
+        assert_eq!(clean_genre(Some("\"bob\"")), Some("bob"));
+        assert_eq!(
+            clean_genre(Some("### top 40 club ###")),
+            Some("top 40 club")
+        );
+        assert_eq!(clean_genre(Some("R&B")), Some("R&B"));
+        assert_eq!(clean_genre(Some("#")), None);
+        assert_eq!(clean_genre(Some("  ")), None);
+        assert_eq!(clean_genre(None), None);
+    }
+
+    #[test]
+    fn names_sort_past_leading_punctuation() {
+        assert_eq!(sort_name("# 100 Greatest"), "100 greatest");
+        assert_eq!(sort_name("!MODA"), "moda");
+        assert_eq!(sort_name("Jazz FM"), "jazz fm");
+        assert_eq!(sort_name("***"), "***");
+    }
+}

@@ -16,7 +16,12 @@ use crate::fingerprint::{sidecar_path, version_score, Sidecar};
 use crate::recording::sanitize;
 
 const COVER_URL: &str = "https://coverartarchive.org/release-group";
-const USER_AGENT: &str = "VibeRadio/0.1 (https://github.com/santosharron/dropstone-cli)";
+/// Cover Art Archive asks clients to identify themselves with a contact URL.
+const USER_AGENT: &str = concat!(
+    "VibeRadio/",
+    env!("CARGO_PKG_VERSION"),
+    " (https://github.com/Gishi1/viberadio)"
+);
 const MIN_MATCH_PERCENT: f32 = 90.0;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]

@@ -20,11 +20,15 @@ fn is_audio_stream(stream_type: u8) -> bool {
     matches!(stream_type, 0x03 | 0x04 | 0x0f | 0x11)
 }
 
+/// How many consecutive packets must carry a sync byte before a layout is
+/// trusted. A single `0x47` pair is common in compressed audio, so a raw AAC
+/// or MP3 segment would otherwise be mistaken for MPEG-TS now and then.
+const SYNC_CHECKS: usize = 8;
+
 #[derive(Debug, Default)]
 pub struct TsDemuxer {
     pmt_pid: Option<u16>,
     audio_pid: Option<u16>,
-    layout: Option<(usize, usize)>,
     pes_remaining: Option<usize>,
 }
 
@@ -36,18 +40,18 @@ impl TsDemuxer {
     /// Extract the elementary audio stream from one segment.
     ///
     /// Returns `false` when the bytes are not MPEG-TS, in which case the caller
-    /// should treat them as a raw audio segment.
+    /// should treat them as a raw audio segment. The layout is detected for
+    /// every segment: each one can start at a different offset, and a stream
+    /// must never be locked into TS mode by one misdetected segment.
     pub fn demux(&mut self, bytes: &[u8], out: &mut Vec<u8>) -> bool {
-        let layout = match self.layout.or_else(|| detect_layout(bytes)) {
-            Some(layout) => layout,
-            None => return false,
+        let Some((offset, stride)) = detect_layout(bytes) else {
+            return false;
         };
-        self.layout = Some(layout);
-
-        let (offset, stride) = layout;
+        // `stride` includes the M2TS timestamp prefix; the packet itself is
+        // always 188 bytes starting at the sync byte.
         let mut index = offset;
-        while index + stride <= bytes.len() {
-            self.packet(&bytes[index..index + stride], out);
+        while index + TS_PACKET <= bytes.len() {
+            self.packet(&bytes[index..index + TS_PACKET], out);
             index += stride;
         }
         true
@@ -56,19 +60,28 @@ impl TsDemuxer {
 
 /// Find the packet offset and stride, tolerating a leading partial packet.
 fn detect_layout(bytes: &[u8]) -> Option<(usize, usize)> {
-    if bytes.len() >= TS_PACKET && bytes[0] == 0x47 {
+    if layout_matches(bytes, 0, TS_PACKET, 1) {
         return Some((0, TS_PACKET));
     }
-    if bytes.len() >= M2TS_PACKET && bytes[M2TS_PREFIX] == 0x47 {
+    if layout_matches(bytes, M2TS_PREFIX, M2TS_PACKET, 1) {
         return Some((M2TS_PREFIX, M2TS_PACKET));
     }
-    // A segment can start mid-packet. Look for two sync bytes one packet apart.
-    for offset in 0..TS_PACKET.min(bytes.len()) {
-        if bytes[offset] == 0x47 && bytes.get(offset + TS_PACKET) == Some(&0x47) {
-            return Some((offset, TS_PACKET));
-        }
-    }
-    None
+    // A segment can start mid-packet. Require at least two aligned packets so
+    // a stray `0x47` cannot pass on its own.
+    (1..TS_PACKET.min(bytes.len()))
+        .find(|offset| layout_matches(bytes, *offset, TS_PACKET, 2))
+        .map(|offset| (offset, TS_PACKET))
+}
+
+/// Whether every packet (up to [`SYNC_CHECKS`]) of this layout starts with a
+/// sync byte, and at least `min_packets` whole packets fit.
+fn layout_matches(bytes: &[u8], offset: usize, stride: usize, min_packets: usize) -> bool {
+    let Some(available) = bytes.len().checked_sub(offset + TS_PACKET) else {
+        return false;
+    };
+    let packets = available / stride + 1;
+    packets >= min_packets
+        && (0..packets.min(SYNC_CHECKS)).all(|packet| bytes[offset + packet * stride] == 0x47)
 }
 
 impl TsDemuxer {
@@ -133,7 +146,8 @@ impl TsDemuxer {
         while index + 5 <= end {
             let stream_type = section[index];
             let pid = (u16::from(section[index + 1] & 0x1f) << 8) | u16::from(section[index + 2]);
-            let es_info = (usize::from(section[index + 3] & 0x0f) << 8) | usize::from(section[index + 4]);
+            let es_info =
+                (usize::from(section[index + 3] & 0x0f) << 8) | usize::from(section[index + 4]);
             if is_audio_stream(stream_type) {
                 self.audio_pid = Some(pid);
                 return;
@@ -271,6 +285,69 @@ mod tests {
         assert!(demuxer.demux(&first, &mut out));
         assert!(demuxer.demux(&second, &mut out));
         assert_eq!(out, b"firstsecond-segment");
+    }
+
+    #[test]
+    fn a_raw_segment_with_a_stray_sync_pair_is_not_ts() {
+        // Compressed audio contains `0x47` bytes 188 apart now and then. That
+        // alone must not switch the stream into TS mode.
+        let mut raw = vec![0xffu8; 4096];
+        raw[10] = 0x47;
+        raw[10 + TS_PACKET] = 0x47;
+        let mut demuxer = TsDemuxer::new();
+        let mut out = Vec::new();
+        assert!(!demuxer.demux(&raw, &mut out));
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn a_misdetected_segment_does_not_lock_later_segments_into_ts() {
+        let mut demuxer = TsDemuxer::new();
+        let mut out = Vec::new();
+        let mut segment = Vec::new();
+        segment.extend_from_slice(&pat());
+        segment.extend_from_slice(&pmt());
+        segment.extend_from_slice(&pes(b"ts"));
+        assert!(demuxer.demux(&segment, &mut out));
+        // A later raw segment is still reported as raw audio.
+        assert!(!demuxer.demux(&[0xffu8; 2048], &mut out));
+        assert_eq!(out, b"ts");
+    }
+
+    #[test]
+    fn each_segment_finds_its_own_offset() {
+        let mut demuxer = TsDemuxer::new();
+        let mut out = Vec::new();
+        // The first segment starts mid-packet.
+        let mut first = vec![0x00, 0x11, 0x22];
+        first.extend_from_slice(&pat());
+        first.extend_from_slice(&pmt());
+        first.extend_from_slice(&pes(b"one-"));
+        assert!(demuxer.demux(&first, &mut out));
+        // The second starts on a packet boundary.
+        let mut second = Vec::new();
+        second.extend_from_slice(&pes(b"two"));
+        second.extend_from_slice(&pes(b"!"));
+        assert!(demuxer.demux(&second, &mut out));
+        assert_eq!(out, b"one-two!");
+    }
+
+    #[test]
+    fn m2ts_packets_exclude_the_next_timestamp_prefix() {
+        // An unbounded PES (length 0) whose payload fills the whole packet, so
+        // any byte read past the 188-byte packet would show up in the output.
+        let audio = vec![0x5a; TS_PACKET - 4 - 9];
+        let mut data = vec![0x00, 0x00, 0x01, 0xc0, 0x00, 0x00, 0x80, 0x00, 0x00];
+        data.extend_from_slice(&audio);
+        let mut segment = Vec::new();
+        for packet in [pat(), pmt(), packet(0x0101, true, &data)] {
+            segment.extend_from_slice(&[0xaa; M2TS_PREFIX]);
+            segment.extend_from_slice(&packet);
+        }
+        let mut demuxer = TsDemuxer::new();
+        let mut out = Vec::new();
+        assert!(demuxer.demux(&segment, &mut out));
+        assert_eq!(out, audio);
     }
 
     #[test]

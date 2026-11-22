@@ -11,8 +11,15 @@ use serde::Deserialize;
 
 use crate::models::StationSeed;
 
-const TOP_URL: &str = "https://de1.api.radio-browser.info/json/stations/topclick";
-const USER_AGENT: &str = "VibeRadio/0.1";
+/// radio-browser runs several mirrors and asks clients not to depend on one.
+/// They are tried in order until one answers.
+const MIRRORS: &[&str] = &[
+    "https://de1.api.radio-browser.info",
+    "https://de2.api.radio-browser.info",
+    "https://fi1.api.radio-browser.info",
+    "https://at1.api.radio-browser.info",
+];
+const USER_AGENT: &str = crate::USER_AGENT;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_STATIONS: usize = 5000;
 
@@ -92,7 +99,7 @@ pub fn parse_stations(json: &str) -> Vec<StationSeed> {
             bitrate: station
                 .bitrate
                 .and_then(|value| u32::try_from(value).ok())
-                .filter(|value| *value > 0),
+                .and_then(crate::bitrate::normalize_kbps),
         });
         if seeds.len() >= MAX_STATIONS {
             break;
@@ -134,24 +141,34 @@ pub fn fetch_stations() -> Result<Vec<StationSeed>, String> {
             .timeout(REQUEST_TIMEOUT)
             .build()
             .map_err(|e| e.to_string())?;
-        let url = format!("{TOP_URL}/{MAX_STATIONS}");
-        let response = client
-            .get(&url)
-            .query(&[("hidebroken", "true")])
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
-        if !response.status().is_success() {
-            return Err(format!("radio-browser answered {}", response.status()));
+        let mut last_error = "radio-browser returned no playable stations".to_string();
+        for mirror in MIRRORS {
+            match fetch_top(&client, mirror).await {
+                Ok(seeds) if !seeds.is_empty() => return Ok(seeds),
+                Ok(_) => {}
+                Err(e) => {
+                    log::warn!("radio-browser mirror {mirror} failed: {e}");
+                    last_error = e;
+                }
+            }
         }
-        let text = response.text().await.map_err(|e| e.to_string())?;
-        let seeds = parse_stations(&text);
-        if seeds.is_empty() {
-            Err("radio-browser returned no playable stations".to_string())
-        } else {
-            Ok(seeds)
-        }
+        Err(last_error)
     })
+}
+
+async fn fetch_top(client: &reqwest::Client, mirror: &str) -> Result<Vec<StationSeed>, String> {
+    let url = format!("{mirror}/json/stations/topclick/{MAX_STATIONS}");
+    let response = client
+        .get(&url)
+        .query(&[("hidebroken", "true")])
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !response.status().is_success() {
+        return Err(format!("radio-browser answered {}", response.status()));
+    }
+    let text = response.text().await.map_err(|e| e.to_string())?;
+    Ok(parse_stations(&text))
 }
 
 #[cfg(test)]

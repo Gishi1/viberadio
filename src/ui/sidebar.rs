@@ -7,6 +7,9 @@ use crate::i18n::t;
 use super::theme::Theme;
 use super::{space, text, Action, LibraryFilter, LibraryStats, UiState, SIDEBAR_ITEM_HEIGHT};
 
+/// Genres listed before "Show all genres".
+const GENRE_PREVIEW: usize = 25;
+
 pub fn render(
     ui: &mut egui::Ui,
     theme: &Theme,
@@ -134,11 +137,35 @@ pub fn render(
                     );
                 });
             }
-            for (genre, count) in &stats.genres {
+            // Genres arrive largest first. A big directory has hundreds, so
+            // only the top ones show until the user asks for the rest; the
+            // active genre always stays visible.
+            let limit = if state.show_all_genres {
+                usize::MAX
+            } else {
+                GENRE_PREVIEW
+            };
+            for (index, (genre, count)) in stats.genres.iter().enumerate() {
                 let active = matches!(&state.filter, LibraryFilter::Genre(name) if name == genre);
+                if index >= limit && !active {
+                    continue;
+                }
                 if item(ui, theme, genre, Some(*count), active).clicked() {
                     state.filter = LibraryFilter::Genre(genre.clone());
                 }
+            }
+            if stats.genres.len() > GENRE_PREVIEW {
+                let label = if state.show_all_genres {
+                    t("sidebar.fewer_genres").to_string()
+                } else {
+                    crate::i18n::tf("sidebar.all_genres", &[&stats.genres.len().to_string()])
+                };
+                ui.horizontal(|ui| {
+                    ui.add_space(12.0);
+                    if ui.link(label).clicked() {
+                        state.show_all_genres = !state.show_all_genres;
+                    }
+                });
             }
             ui.add_space(8.0);
             ui.spacing_mut().item_spacing.y = old_spacing;

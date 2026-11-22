@@ -18,6 +18,7 @@ mod icon;
 mod levels;
 mod logging;
 mod media;
+mod metadata;
 mod models;
 mod mpegts;
 mod player;
@@ -32,15 +33,12 @@ mod tray;
 mod ui;
 mod verified;
 
+/// User agent for every outgoing request, kept in step with the crate version.
+pub(crate) const USER_AGENT: &str = concat!("VibeRadio/", env!("CARGO_PKG_VERSION"));
+
 fn main() -> eframe::Result<()> {
     logging::init();
     desktop::install();
-
-    // Use dirs crate for proper data directory
-    // This will use:
-    // - Linux: ~/.local/share/viberadio
-    // - Windows: %APPDATA%\VibeRadio
-    // - macOS: ~/Library/Application Support/VibeRadio
 
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
@@ -61,4 +59,3 @@ fn main() -> eframe::Result<()> {
         Box::new(|cc| Ok(Box::new(app::VibeRadioApp::new(cc)))),
     )
 }
-mod metadata;

@@ -187,9 +187,7 @@ fn map_event(event: souvlaki::MediaControlEvent) -> Option<MediaEvent> {
         Event::Stop => Some(MediaEvent::Stop),
         Event::Next => Some(MediaEvent::Next),
         Event::Previous => Some(MediaEvent::Previous),
-        Event::SetVolume(volume) if volume.is_finite() => {
-            Some(MediaEvent::Volume(volume as f32))
-        }
+        Event::SetVolume(volume) if volume.is_finite() => Some(MediaEvent::Volume(volume as f32)),
         Event::SetVolume(_) => None,
         Event::Raise => Some(MediaEvent::Raise),
         Event::Quit => Some(MediaEvent::Quit),
@@ -276,7 +274,10 @@ mod tests {
             None
         );
         assert_eq!(
-            map_event(Event::SeekBy(souvlaki::SeekDirection::Backward, std::time::Duration::from_secs(5))),
+            map_event(Event::SeekBy(
+                souvlaki::SeekDirection::Backward,
+                std::time::Duration::from_secs(5)
+            )),
             None
         );
         assert_eq!(map_event(Event::OpenUri("http://a".into())), None);

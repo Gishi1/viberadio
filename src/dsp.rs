@@ -24,8 +24,9 @@ pub const MAX_CUT_DB: f32 = -18.0;
 pub const MAX_TRIM_DB: f32 = 12.0;
 
 /// Fixed Dynamic Boost presets. The UI exposes only these four choices.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DspPreset {
+    #[default]
     Off,
     Light,
     Medium,
@@ -83,12 +84,6 @@ impl DspPreset {
     }
 }
 
-impl Default for DspPreset {
-    fn default() -> Self {
-        DspPreset::Off
-    }
-}
-
 /// The per-stream DSP chain. One instance per decoder attempt.
 pub struct Dsp {
     preset: DspPreset,
@@ -101,12 +96,7 @@ pub struct Dsp {
 }
 
 impl Dsp {
-    pub fn new(
-        preset: DspPreset,
-        trim_db: f32,
-        sample_rate: u32,
-        channels: u16,
-    ) -> Self {
+    pub fn new(preset: DspPreset, trim_db: f32, sample_rate: u32, channels: u16) -> Self {
         // `process` runs once per interleaved sample, so the update rate is the
         // per-channel rate times the channel count. Using the per-channel rate
         // would halve every time constant on stereo.
@@ -148,7 +138,9 @@ impl Dsp {
     /// Process interleaved samples in place. `Off` with a 0 dB trim is a
     /// bit-exact passthrough; NaN/Inf samples become silence.
     pub fn process(&mut self, samples: &mut [f32]) {
-        if self.preset == DspPreset::Off && self.trim_db == 0.0 {
+        // Only bypass once the trim ramp has actually reached unity; switching
+        // while it is still ramping back from a boost or cut would click.
+        if self.preset == DspPreset::Off && self.trim_db == 0.0 && self.trim_gain == 1.0 {
             // Finite samples are bit-exact; non-finite samples are still made
             // safe, because the sink must never receive NaN or Inf.
             for sample in samples.iter_mut() {
@@ -166,6 +158,12 @@ impl Dsp {
                 continue;
             }
             self.trim_gain += self.trim_coeff * (target_trim - self.trim_gain);
+            // In f32 a one-pole ramp stalls about 1e-4 short of its target,
+            // once each step is below half an ULP. Snap when within 0.1%
+            // (about 0.009 dB) so the bypass above can engage again.
+            if (target_trim - self.trim_gain).abs() < 1e-3 * target_trim {
+                self.trim_gain = target_trim;
+            }
             let mut value = *sample;
             if self.preset.enabled() {
                 value = self.agc.process(value, max_boost);
@@ -296,6 +294,27 @@ pub fn db_to_linear(db: f32) -> f32 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn returning_the_trim_to_zero_ramps_before_bypassing() {
+        let mut dsp = Dsp::new(DspPreset::Off, 6.0, 48_000, 2);
+        dsp.set_trim_db(0.0);
+        // The first block must still be ramping down from +6 dB, not jump
+        // straight to unity.
+        let mut first = vec![0.25f32; 64];
+        dsp.process(&mut first);
+        assert!(
+            first[0] > 0.25 * 1.5,
+            "gain dropped instantly: {}",
+            first[0]
+        );
+        // Once the ramp settles the chain is a bit-exact passthrough again.
+        let mut settle = vec![0.25f32; 48_000];
+        dsp.process(&mut settle);
+        let mut after = vec![0.123f32; 16];
+        dsp.process(&mut after);
+        assert!(after.iter().all(|sample| *sample == 0.123));
+    }
+
     const RATE: u32 = 48_000;
 
     fn sine(amplitude: f32, seconds: f32) -> Vec<f32> {
@@ -336,14 +355,13 @@ mod tests {
 
     #[test]
     fn a_loud_transient_never_exceeds_the_ceiling() {
-        let mut samples = vec![0.0f32; RATE as usize];
         // A full-scale step with a +12 dB trim, before the slow AGC can react.
-        for sample in &mut samples {
-            *sample = 1.0;
-        }
+        let mut samples = vec![1.0f32; RATE as usize];
         let mut dsp = Dsp::new(DspPreset::Light, 12.0, RATE, 1);
         dsp.process(&mut samples);
-        let peak = samples.iter().fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+        let peak = samples
+            .iter()
+            .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
         assert!(
             peak <= db_to_linear(CEILING_DB) + 1e-4,
             "peak {peak} exceeded the ceiling"

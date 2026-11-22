@@ -15,6 +15,14 @@ pub enum ProbeEvent {
     Done,
 }
 
+/// A bitrate in kbps. Some directories and servers report bits per second
+/// (`128000`); no real stream reaches 10 000 kbps, so a value that large is
+/// converted. Zero means unknown.
+pub fn normalize_kbps(value: u32) -> Option<u32> {
+    let kbps = if value >= 10_000 { value / 1000 } else { value };
+    (kbps > 0).then_some(kbps)
+}
+
 /// The bitrate in one header, when it is a positive `icy-br`, `ice-bitrate`
 /// or `icy-bitrate` value.
 pub fn from_header(name: &str, value: &str) -> Option<u32> {
@@ -24,7 +32,15 @@ pub fn from_header(name: &str, value: &str) -> Option<u32> {
     {
         return None;
     }
-    value.trim().parse::<u32>().ok().filter(|value| *value > 0)
+    // Some servers repeat the value per channel or list alternatives, as in
+    // `icy-br: 128,128`; the first number is the stream's bitrate.
+    value
+        .split(',')
+        .next()?
+        .trim()
+        .parse::<u32>()
+        .ok()
+        .and_then(normalize_kbps)
 }
 
 /// Probe every URL for its advertised bitrate, with bounded concurrency.
@@ -51,7 +67,7 @@ pub fn probe_streams(
     };
     runtime.block_on(async move {
         let client = match reqwest::Client::builder()
-            .user_agent("VibeRadio/0.1")
+            .user_agent(crate::USER_AGENT)
             .timeout(TIMEOUT)
             .redirect(reqwest::redirect::Policy::limited(8))
             .build()
@@ -118,6 +134,19 @@ mod tests {
         assert_eq!(from_header("icy-br", "0"), None);
         assert_eq!(from_header("icy-br", "fast"), None);
         assert_eq!(from_header("content-type", "audio/mpeg"), None);
+        // Per-channel or alternative lists use the first value.
+        assert_eq!(from_header("icy-br", "128,128"), Some(128));
+        assert_eq!(from_header("icy-br", "64, 32"), Some(64));
+        assert_eq!(from_header("icy-br", "128000"), Some(128));
+    }
+
+    #[test]
+    fn bits_per_second_become_kbps() {
+        assert_eq!(normalize_kbps(128000), Some(128));
+        assert_eq!(normalize_kbps(64000), Some(64));
+        assert_eq!(normalize_kbps(1411), Some(1411));
+        assert_eq!(normalize_kbps(320), Some(320));
+        assert_eq!(normalize_kbps(0), None);
     }
 
     #[test]
@@ -125,9 +154,7 @@ mod tests {
         use std::io::{Read, Write};
         use std::net::TcpListener;
 
-        if std::env::var_os("HTTP_PROXY").is_some()
-            || std::env::var_os("http_proxy").is_some()
-        {
+        if std::env::var_os("HTTP_PROXY").is_some() || std::env::var_os("http_proxy").is_some() {
             return;
         }
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

@@ -14,7 +14,10 @@ pub fn shutdown_command() -> (&'static str, &'static [&'static str]) {
     }
     #[cfg(target_os = "macos")]
     {
-        ("osascript", &["-e", "tell app \"System Events\" to shut down"])
+        (
+            "osascript",
+            &["-e", "tell app \"System Events\" to shut down"],
+        )
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     {

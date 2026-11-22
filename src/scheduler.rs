@@ -82,16 +82,12 @@ impl ScheduleAction {
     pub fn label(self) -> &'static str {
         match self {
             ScheduleAction::Play => crate::i18n::t("schedule.action.play"),
-            ScheduleAction::PlayRecordSplit => {
-                crate::i18n::t("schedule.action.play_record_split")
-            }
+            ScheduleAction::PlayRecordSplit => crate::i18n::t("schedule.action.play_record_split"),
             ScheduleAction::PlayRecordContinuous => {
                 crate::i18n::t("schedule.action.play_record_continuous")
             }
             ScheduleAction::RecordSplit => crate::i18n::t("schedule.action.record_split"),
-            ScheduleAction::RecordContinuous => {
-                crate::i18n::t("schedule.action.record_continuous")
-            }
+            ScheduleAction::RecordContinuous => crate::i18n::t("schedule.action.record_continuous"),
         }
     }
 
@@ -371,13 +367,10 @@ pub fn next_occurrence(
     }
     let anchor = schedule.start_at.date();
     let mut best: Option<Occurrence> = None;
-    for date in candidate_dates(
-        &schedule.recurrence,
-        anchor,
-        now.date_naive(),
-        1,
-        LOOKBACK_DAYS + 2,
-    ) {
+    // Search from the anchor when it is still ahead: a repeating schedule that
+    // starts in three weeks would otherwise have no candidate dates at all.
+    let center = now.date_naive().max(anchor);
+    for date in candidate_dates(&schedule.recurrence, anchor, center, 1, LOOKBACK_DAYS + 2) {
         if !schedule.recurrence.matches(date, anchor) {
             continue;
         }
@@ -404,7 +397,9 @@ pub fn next_schedule<'a>(
 ) -> Option<(&'a Schedule, Occurrence)> {
     schedules
         .iter()
-        .filter_map(|schedule| next_occurrence(schedule, now, resolve).map(|occurrence| (schedule, occurrence)))
+        .filter_map(|schedule| {
+            next_occurrence(schedule, now, resolve).map(|occurrence| (schedule, occurrence))
+        })
         .min_by_key(|(_, occurrence)| occurrence.start)
 }
 
@@ -565,7 +560,10 @@ where
 
 fn round_up_to_minute(time: NaiveDateTime) -> NaiveDateTime {
     let time = time + Duration::minutes(1);
-    time.with_second(0).unwrap_or(time).with_nanosecond(0).unwrap_or(time)
+    time.with_second(0)
+        .unwrap_or(time)
+        .with_nanosecond(0)
+        .unwrap_or(time)
 }
 
 // ---------------------------------------------------------------------------
@@ -801,7 +799,7 @@ impl SchedulerRuntime {
                     result.marks.push((schedule.id, occurrence.start));
                     if !known_stations.contains(&schedule.station_id) {
                         self.message =
-                            Some("Scheduled station is no longer in the library".to_string());
+                            Some(crate::i18n::t("msg.schedule_station_missing").to_string());
                         continue;
                     }
                     result.effects.push(SchedulerEffect::Start {
@@ -874,10 +872,7 @@ impl SchedulerRuntime {
                 }
                 match (self.runner)(command) {
                     Ok(()) => {
-                        self.message = Some(crate::i18n::tf(
-                            "msg.schedule_command_ran",
-                            &[command],
-                        ))
+                        self.message = Some(crate::i18n::tf("msg.schedule_command_ran", &[command]))
                     }
                     Err(e) => {
                         self.message = Some(crate::i18n::tf(
@@ -974,7 +969,8 @@ impl ScheduleDraft {
     /// Validate the form and build the persisted shape. `now_local` is used only
     /// to give a clear error for a one-time window that has already closed.
     pub fn to_schedule(&self, id: Uuid, now_local: NaiveDateTime) -> Result<Schedule, String> {
-        let station_id = self.station_id
+        let station_id = self
+            .station_id
             .ok_or_else(|| crate::i18n::t("schedule.error.station").to_string())?;
         let date = NaiveDate::parse_from_str(self.start_date.trim(), "%Y-%m-%d")
             .map_err(|_| crate::i18n::t("schedule.error.start_date").to_string())?;
@@ -1036,10 +1032,7 @@ pub fn format_countdown(remaining: Duration) -> String {
             &[&hours.to_string(), &minutes.to_string()],
         )
     } else {
-        crate::i18n::tf(
-            "schedule.countdown.minutes",
-            &[&minutes.max(1).to_string()],
-        )
+        crate::i18n::tf("schedule.countdown.minutes", &[&minutes.max(1).to_string()])
     }
 }
 
@@ -1127,6 +1120,19 @@ mod tests {
         let next = next_occurrence(&value, utc(2024, 1, 2, 12, 0), &resolve_utc).unwrap();
         assert_eq!(next.start, utc(2024, 1, 3, 7, 0));
         assert_eq!(next.start.weekday(), Weekday::Wed);
+    }
+
+    #[test]
+    fn a_repeating_schedule_that_starts_weeks_ahead_has_a_countdown() {
+        let value = schedule(
+            Recurrence::Weekly(vec![Weekday::Wed]),
+            naive(2024, 2, 1, 7, 0),
+            Some(naive(2024, 2, 1, 8, 0)),
+        );
+        // Three weeks before the anchor; the first Wednesday on or after
+        // 2024-02-01 (a Thursday) is 2024-02-07.
+        let next = next_occurrence(&value, utc(2024, 1, 10, 12, 0), &resolve_utc).unwrap();
+        assert_eq!(next.start, utc(2024, 2, 7, 7, 0));
     }
 
     #[test]
@@ -1254,10 +1260,7 @@ mod tests {
             let shifted = if time.time() >= NaiveTime::from_hms_opt(2, 0, 0).unwrap()
                 && time.time() < NaiveTime::from_hms_opt(3, 0, 0).unwrap()
             {
-                NaiveDateTime::new(
-                    time.date(),
-                    NaiveTime::from_hms_opt(3, 0, 0).unwrap(),
-                )
+                NaiveDateTime::new(time.date(), NaiveTime::from_hms_opt(3, 0, 0).unwrap())
             } else {
                 time
             };
@@ -1389,7 +1392,12 @@ mod tests {
         let known = HashSet::from([station_id]);
         let mut runtime = SchedulerRuntime::new();
 
-        let first = runtime.tick(&[value.clone()], &known, utc(2026, 11, 8, 7, 30), &resolve_utc);
+        let first = runtime.tick(
+            &[value.clone()],
+            &known,
+            utc(2026, 11, 8, 7, 30),
+            &resolve_utc,
+        );
         assert_eq!(first.marks, vec![(value.id, utc(2026, 11, 8, 7, 0))]);
         assert!(matches!(
             first.effects.as_slice(),
@@ -1482,8 +1490,16 @@ mod tests {
         let known = HashSet::from([station_id]);
 
         let mut runtime = SchedulerRuntime::new();
-        let result = runtime.tick(&[value.clone()], &known, utc(2026, 11, 8, 7, 30), &resolve_utc);
-        assert!(result.marks.is_empty(), "a resumed window is not marked again");
+        let result = runtime.tick(
+            &[value.clone()],
+            &known,
+            utc(2026, 11, 8, 7, 30),
+            &resolve_utc,
+        );
+        assert!(
+            result.marks.is_empty(),
+            "a resumed window is not marked again"
+        );
         assert!(matches!(
             result.effects.as_slice(),
             [SchedulerEffect::Start { .. }]
@@ -1494,7 +1510,13 @@ mod tests {
         let end = runtime.tick(&[], &known, utc(2026, 11, 8, 8, 0), &resolve_utc);
         assert!(matches!(
             end.effects.as_slice(),
-            [SchedulerEffect::Stop { playback_id: Some(7), .. }, SchedulerEffect::Finish { .. }]
+            [
+                SchedulerEffect::Stop {
+                    playback_id: Some(7),
+                    ..
+                },
+                SchedulerEffect::Finish { .. }
+            ]
         ));
     }
 
@@ -1534,7 +1556,12 @@ mod tests {
         value.action = ScheduleAction::PlayRecordContinuous;
         let known = HashSet::from([station_id]);
         let mut runtime = SchedulerRuntime::new();
-        runtime.tick(&[value.clone()], &known, utc(2026, 11, 8, 7, 30), &resolve_utc);
+        runtime.tick(
+            &[value.clone()],
+            &known,
+            utc(2026, 11, 8, 7, 30),
+            &resolve_utc,
+        );
         runtime.attach(value.id, Some(9), false, true);
 
         let stop = runtime.cancel(value.id).expect("active window");
@@ -1583,7 +1610,13 @@ mod tests {
         let first_end = runtime.tick(&[], &known, utc(2026, 11, 8, 8, 0), &resolve_utc);
         assert!(matches!(
             first_end.effects.as_slice(),
-            [SchedulerEffect::Stop { owns_stream: false, .. }, SchedulerEffect::Finish { .. }]
+            [
+                SchedulerEffect::Stop {
+                    owns_stream: false,
+                    ..
+                },
+                SchedulerEffect::Finish { .. }
+            ]
         ));
         assert_eq!(runtime.active_count(), 1);
 
@@ -1629,11 +1662,17 @@ mod tests {
 
         assert!(matches!(
             runtime.cancel(first.id),
-            Some(SchedulerEffect::Stop { owns_stream: false, .. })
+            Some(SchedulerEffect::Stop {
+                owns_stream: false,
+                ..
+            })
         ));
         assert!(matches!(
             runtime.cancel(second.id),
-            Some(SchedulerEffect::Stop { owns_stream: true, .. })
+            Some(SchedulerEffect::Stop {
+                owns_stream: true,
+                ..
+            })
         ));
     }
 
@@ -1649,7 +1688,12 @@ mod tests {
         value.finish_action = FinishAction::CloseApp;
         let known = HashSet::from([station_id]);
         let mut runtime = SchedulerRuntime::new();
-        runtime.tick(&[value.clone()], &known, utc(2026, 11, 8, 7, 30), &resolve_utc);
+        runtime.tick(
+            &[value.clone()],
+            &known,
+            utc(2026, 11, 8, 7, 30),
+            &resolve_utc,
+        );
         runtime.attach(value.id, Some(3), true, false);
 
         // Resumed two hours after the window closed: stop, but do not close.
@@ -1659,7 +1703,11 @@ mod tests {
             [SchedulerEffect::Stop { .. }]
         ));
         assert!(!runtime.pending_close);
-        assert!(runtime.message.as_deref().unwrap().contains("finish skipped"));
+        assert!(runtime
+            .message
+            .as_deref()
+            .unwrap()
+            .contains("finish skipped"));
     }
 
     #[test]
@@ -1695,7 +1743,11 @@ mod tests {
 
         runtime.apply_finish(&FinishAction::RunCommand("echo scheduled".to_string()));
         assert_eq!(seen.lock().unwrap().as_slice(), ["echo scheduled"]);
-        assert!(runtime.message.as_deref().unwrap().contains("Ran scheduled"));
+        assert!(runtime
+            .message
+            .as_deref()
+            .unwrap()
+            .contains("Ran scheduled"));
     }
 
     #[test]

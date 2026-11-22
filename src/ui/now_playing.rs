@@ -41,10 +41,17 @@ pub fn render(
     }
     ui.add_space(space::S);
     ui.horizontal(|ui| {
-        if now_playing.is_some()
-            && ui.add(ghost_button(t("panel.want_this"), theme)).clicked()
-        {
+        if now_playing.is_some() && ui.add(ghost_button(t("panel.want_this"), theme)).clicked() {
             actions.push(Action::WantCurrent);
+        }
+        if let Some(title) = now_playing {
+            if ui
+                .add(ghost_button(t("panel.copy"), theme))
+                .on_hover_text(t("panel.copy_title"))
+                .clicked()
+            {
+                ui.ctx().copy_text(title.to_string());
+            }
         }
         if let Some(station) = station {
             if ui.add(ghost_button(t("panel.info"), theme)).clicked() {
@@ -140,7 +147,8 @@ pub fn render(
             for (index, entry) in playlist.entries.iter().enumerate() {
                 let width = ui.available_width();
                 let (rect, response) =
-                    ui.allocate_exact_size(egui::vec2(width, 28.0), egui::Sense::hover());
+                    ui.allocate_exact_size(egui::vec2(width, 28.0), egui::Sense::click());
+                let text = entry_text(entry);
                 if response.hovered() {
                     ui.painter().rect_filled(rect, 4.0, theme.bg_hover);
                 }
@@ -171,10 +179,25 @@ pub fn render(
                     ),
                     egui::pos2(left, rect.center().y),
                     egui::Align2::LEFT_CENTER,
-                    &entry_text(entry),
+                    &text,
                     egui::FontId::proportional(text::CAPTION),
                     theme.text_primary,
                 );
+                let want = Action::WantSong {
+                    artist: (!entry.artist.trim().is_empty()).then(|| entry.artist.clone()),
+                    title: entry.title.clone(),
+                };
+                response.clone().context_menu(|ui| {
+                    if ui.button(t("panel.copy_title")).clicked() {
+                        ui.ctx().copy_text(text.clone());
+                        ui.close_menu();
+                    }
+                    if ui.button(t("panel.want_this")).clicked() {
+                        actions.push(want.clone());
+                        ui.close_menu();
+                    }
+                });
+                let response = response.on_hover_text(&text);
                 if response.hovered() {
                     let plus_rect = egui::Rect::from_center_size(
                         egui::pos2(rect.right() - plus_width / 2.0, rect.center().y),
@@ -193,11 +216,7 @@ pub fn render(
                         theme.accent,
                     );
                     if plus.clicked() {
-                        actions.push(Action::WantSong {
-                            artist: (!entry.artist.trim().is_empty())
-                                .then(|| entry.artist.clone()),
-                            title: entry.title.clone(),
-                        });
+                        actions.push(want);
                     }
                 }
             }
@@ -235,6 +254,20 @@ fn entry_text(entry: &crate::station_playlist::PlaylistEntry) -> String {
 }
 
 fn display_time(at: &str) -> String {
+    // Provider timestamps carry their own offset; show them in local time so
+    // they line up with the live history rows.
+    let at = at.trim();
+    let with_offset = chrono::DateTime::parse_from_rfc3339(at).ok().or_else(|| {
+        ["%Y-%m-%d %H:%M:%S %z", "%Y-%m-%dT%H:%M:%S%z"]
+            .iter()
+            .find_map(|format| chrono::DateTime::parse_from_str(at, format).ok())
+    });
+    if let Some(parsed) = with_offset {
+        return parsed
+            .with_timezone(&chrono::Local)
+            .format("%H:%M")
+            .to_string();
+    }
     if let Some((_, time)) = at.split_once('T') {
         return time.chars().take(5).collect();
     }

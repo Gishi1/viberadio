@@ -239,7 +239,8 @@ fn has_pls_key(text: &str) -> bool {
         // A PLS without its `[playlist]` header still starts with `File1=`.
         match line.split_once('=') {
             Some((key, _)) => {
-                pls_index(key, "File").is_some() || pls_index(key, "NumberOfEntries").is_some()
+                pls_index(key, "File").is_some()
+                    || key.trim().eq_ignore_ascii_case("NumberOfEntries")
             }
             None => false,
         }
@@ -350,6 +351,14 @@ mod tests {
     const BASE: &str = "http://radio.example/listen/station.m3u";
 
     #[test]
+    fn a_pls_without_header_or_file1_is_still_pls() {
+        let body = "NumberOfEntries=1\nFile2=http://a.example/two\n";
+        let entries = parse(body.as_bytes(), BASE).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].url, "http://a.example/two");
+    }
+
+    #[test]
     fn m3u_resolves_relative_urls_and_keeps_titles() {
         let body = "\u{feff}#EXTM3U\r\n#EXTINF:-1,First Stream\r\nhttp://a.example/one\r\n\r\n# a comment\r\n#EXTINF:-1,Second, with comma\r\n/two\r\n";
         let entries = parse(body.as_bytes(), BASE).unwrap();
@@ -389,7 +398,8 @@ mod tests {
 
     #[test]
     fn pls_handles_quotes_relative_paths_and_missing_titles() {
-        let body = "[playlist]\nfile1=\"stream.mp3\"\nTitle1=\"Quoted\"\nFile2=\"http://b.example/two\"\n";
+        let body =
+            "[playlist]\nfile1=\"stream.mp3\"\nTitle1=\"Quoted\"\nFile2=\"http://b.example/two\"\n";
         let entries = parse(body.as_bytes(), "http://radio.example/dir/list.pls").unwrap();
         assert_eq!(entries[0].url, "http://radio.example/dir/stream.mp3");
         assert_eq!(entries[0].title.as_deref(), Some("Quoted"));
@@ -427,10 +437,7 @@ mod tests {
             kind_from_content_type("audio/x-scpls; charset=utf-8"),
             Some(Kind::Pls)
         );
-        assert_eq!(
-            kind_from_content_type("Audio/X-MPEGURL"),
-            Some(Kind::M3u)
-        );
+        assert_eq!(kind_from_content_type("Audio/X-MPEGURL"), Some(Kind::M3u));
         assert_eq!(kind_from_content_type("audio/mpeg"), None);
         assert_eq!(kind_from_path("/listen/radio.pls"), Some(Kind::Pls));
         assert_eq!(kind_from_path("/listen/radio.M3U8"), Some(Kind::M3u));
