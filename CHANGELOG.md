@@ -21,6 +21,10 @@ All notable changes to VibeRadio are recorded here. The format follows
   played row to copy it or add it to the wishlist; hover shows the full text.
 - The sidebar lists genres largest first, with the top 25 shown until "Show
   all genres" is clicked.
+- `flake.nix` exposes the app as `packages.default`, so `nix build` and
+  `nix profile add .` install it with its desktop entry and icon. The
+  window-system libraries are in the binary's RPATH, so it runs from a
+  launcher without a wrapper.
 
 ### Fixed
 - Wishes set to "record + activate" now record. The coordinator, the
