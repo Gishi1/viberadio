@@ -116,8 +116,8 @@ Download `viberadio-<version>-linux-x86_64.tar.gz` from the releases page,
 extract it and run the binary:
 
 ```bash
-tar xzf viberadio-0.1.2-linux-x86_64.tar.gz
-./viberadio-0.1.2-linux-x86_64/viberadio
+tar xzf viberadio-0.1.3-linux-x86_64.tar.gz
+./viberadio-0.1.3-linux-x86_64/viberadio
 ```
 
 The tarball contains the binary, desktop file, icon, AppStream metadata and
@@ -129,8 +129,8 @@ Download `viberadio-<version>-linux-x86_64.AppImage`, make it executable and
 run it:
 
 ```bash
-chmod +x viberadio-0.1.2-linux-x86_64.AppImage
-./viberadio-0.1.2-linux-x86_64.AppImage
+chmod +x viberadio-0.1.3-linux-x86_64.AppImage
+./viberadio-0.1.3-linux-x86_64.AppImage
 ```
 
 The AppImage bundles the shared libraries it needs. It still requires FUSE; on
@@ -144,8 +144,8 @@ Download `viberadio-<version>-macos-aarch64.tar.gz` for Apple Silicon or
 binary:
 
 ```bash
-tar xzf viberadio-0.1.2-macos-aarch64.tar.gz
-./viberadio-0.1.2-macos-aarch64/viberadio
+tar xzf viberadio-0.1.3-macos-aarch64.tar.gz
+./viberadio-0.1.3-macos-aarch64/viberadio
 ```
 
 The build is unsigned, so macOS may refuse to open it. Allow it once under
@@ -153,7 +153,7 @@ The build is unsigned, so macOS may refuse to open it. Allow it once under
 flag:
 
 ```bash
-xattr -d com.apple.quarantine viberadio-0.1.2-macos-aarch64/viberadio
+xattr -d com.apple.quarantine viberadio-0.1.3-macos-aarch64/viberadio
 ```
 
 ### Windows

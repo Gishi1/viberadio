@@ -6,6 +6,8 @@ All notable changes to VibeRadio are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-11-28
+
 ### Added
 - Keyboard navigation in the station list: Up/Down, PgUp/PgDn, Home/End move
   the selection (the list scrolls to follow), and Enter plays it.
@@ -162,6 +164,7 @@ All notable changes to VibeRadio are recorded here. The format follows
 - Broken-station detection with bulk removal, multi-select and bitrate probing.
 - Flatpak manifest, release script, GitHub Actions and GitLab CI packaging.
 
+[0.1.3]: https://github.com/Gishi1/viberadio/releases/tag/v0.1.3
 [0.1.2]: https://github.com/Gishi1/viberadio/releases/tag/v0.1.2
 [0.1.1]: https://github.com/Gishi1/viberadio/releases/tag/v0.1.1
 [0.1.0]: https://github.com/Gishi1/viberadio/releases/tag/v0.1.0
