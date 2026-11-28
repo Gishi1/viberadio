@@ -32,6 +32,13 @@ mod imp {
         if std::env::var_os("FLATPAK_ID").is_some() {
             return;
         }
+        let exec = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("viberadio"));
+        // A user-level entry has the same file name as the packaged one, so it
+        // would mask it, and it would pin a path that a package upgrade (or a
+        // Nix garbage collection) removes, hiding the app from the menu.
+        if is_packaged(&exec) {
+            return;
+        }
         let Some(data) = dirs::data_dir() else {
             return;
         };
@@ -75,11 +82,7 @@ mod imp {
             .map(|path| path.display().to_string())
             .unwrap_or_else(|| "viberadio".to_string());
 
-        let exec = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("viberadio"));
-        let desktop = DESKTOP
-            .replace("Exec=viberadio", &format!("Exec=\"{}\"", exec.display()))
-            .replace("TryExec=viberadio", &format!("TryExec={}", exec.display()))
-            .replace("Icon=viberadio", &format!("Icon={icon_ref}"));
+        let desktop = desktop_entry(&exec, &icon_ref);
         if write_if_changed(&apps.join("viberadio.desktop"), desktop.as_bytes()) {
             wrote = true;
         }
@@ -92,6 +95,32 @@ mod imp {
                 .stderr(Stdio::null())
                 .status();
         }
+    }
+
+    /// Binaries under these prefixes come from a package that installs its
+    /// own desktop entry and icon.
+    pub(super) fn is_packaged(exec: &Path) -> bool {
+        exec.starts_with("/nix/store") || exec.starts_with("/usr")
+    }
+
+    /// The bundled entry with `Exec`, `TryExec` and `Icon` pointed at this
+    /// binary and icon. Keys are matched per line: `TryExec=` contains
+    /// `Exec=`, and `TryExec` takes a plain path, not a quoted command line.
+    pub(super) fn desktop_entry(exec: &Path, icon: &str) -> String {
+        let mut out = String::with_capacity(DESKTOP.len() + 128);
+        for line in DESKTOP.lines() {
+            if line.starts_with("Exec=") {
+                out.push_str(&format!("Exec=\"{}\"", exec.display()));
+            } else if line.starts_with("TryExec=") {
+                out.push_str(&format!("TryExec={}", exec.display()));
+            } else if line.starts_with("Icon=") {
+                out.push_str(&format!("Icon={icon}"));
+            } else {
+                out.push_str(line);
+            }
+            out.push('\n');
+        }
+        out
     }
 
     fn write_if_changed(path: &Path, bytes: &[u8]) -> bool {
@@ -132,5 +161,31 @@ mod imp {
             return false;
         }
         write_if_changed(path, &encoded)
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::path::Path;
+
+    use super::imp::{desktop_entry, is_packaged};
+
+    #[test]
+    fn entry_quotes_exec_but_not_tryexec() {
+        let entry = desktop_entry(Path::new("/home/me/my apps/viberadio"), "/icons/vr.png");
+        assert!(entry.contains("\nExec=\"/home/me/my apps/viberadio\"\n"));
+        assert!(entry.contains("\nTryExec=/home/me/my apps/viberadio\n"));
+        assert!(entry.contains("\nIcon=/icons/vr.png\n"));
+        assert!(!entry.contains("TryExec=\""));
+    }
+
+    #[test]
+    fn packaged_locations_are_skipped() {
+        assert!(is_packaged(Path::new(
+            "/nix/store/abc-viberadio-0.1.2/bin/viberadio"
+        )));
+        assert!(is_packaged(Path::new("/usr/bin/viberadio")));
+        assert!(!is_packaged(Path::new("/home/me/viberadio/viberadio")));
+        assert!(!is_packaged(Path::new("/usr2/viberadio")));
     }
 }

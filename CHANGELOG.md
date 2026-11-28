@@ -71,6 +71,11 @@ All notable changes to VibeRadio are recorded here. The format follows
   recognised; the radio-browser import falls back to other mirrors.
 - Continuous recordings and untitled tracks are no longer named
   "Station -  -.mp3"; empty template fields drop their separators.
+- VibeRadio shows up in the application menu again. The user-level desktop
+  entry wrote `TryExec` as a quoted path, which desktops treat as missing, so
+  they hid the entry. Packaged installs (Nix, `.deb`) no longer write that
+  entry at all, because it masked the package's own entry and pinned a path
+  that upgrades remove.
 
 ### Changed
 - The player bar's main button stops the selected station while it plays, and
